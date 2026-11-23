@@ -153,7 +153,7 @@ fun LaboScreen() {
                 Icon(Icons.Outlined.Science, contentDescription = null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("Aucune photo", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "« Améliorer » : chaque photo est analysée (compression, bruit, terne, texte) puis nettoyée. « Fusionner » : prends 3 à 8 photos rapides du même sujet (mode rafale du téléphone) pour gagner en détail et en propreté. Les photos de la Caméra arrivent aussi ici.",
+                    "« Améliorer » : chaque photo est analysée (compression, bruit, terne, texte) puis nettoyée. « Fusionner » : prends 3 à 8 photos rapides du même sujet (mode rafale du téléphone) pour gagner en détail et en propreté.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

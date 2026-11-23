@@ -11,11 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Collections
-import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Collections
-import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
@@ -55,22 +53,22 @@ class MainActivity : ComponentActivity() {
 private enum class Tab(val label: String, val icon: ImageVector, val iconSelected: ImageVector) {
     ATELIER("Atelier", Icons.Outlined.Tune, Icons.Rounded.Tune),
     MULTI("Multi & Lot", Icons.Outlined.Collections, Icons.Rounded.Collections),
-    LABO("Labo", Icons.Outlined.Science, Icons.Rounded.Science),
-    CAMERA("Caméra", Icons.Outlined.PhotoCamera, Icons.Rounded.PhotoCamera)
+    LABO("Labo", Icons.Outlined.Science, Icons.Rounded.Science)
 }
 
 @Composable
 fun PixRApp() {
     var selected by rememberSaveable { mutableIntStateOf(Tab.LABO.ordinal) }   // le Labo est le cœur de PixR
+    val activeTab = if (selected in Tab.entries.indices) selected else Tab.LABO.ordinal
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                 Tab.entries.forEachIndexed { i, t ->
                     NavigationBarItem(
-                        selected = selected == i,
+                        selected = activeTab == i,
                         onClick = { selected = i },
-                        icon = { Icon(if (selected == i) t.iconSelected else t.icon, contentDescription = null) },
+                        icon = { Icon(if (activeTab == i) t.iconSelected else t.icon, contentDescription = null) },
                         label = { Text(t.label) }
                     )
                 }
@@ -79,10 +77,9 @@ fun PixRApp() {
     ) { inner ->
         Box(Modifier.fillMaxSize().padding(inner)) {
             // Les écrans restent composés (taille 0 quand masqués) pour conserver photos et réglages.
-            Box(if (selected == 0) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { AtelierScreen() }
-            Box(if (selected == 1) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { MultiBatchScreen() }
-            if (selected == Tab.LABO.ordinal) LaboScreen()
-            if (selected == Tab.CAMERA.ordinal) CameraScreen(onOpenAtelier = { selected = 0 }, onOpenLabo = { selected = Tab.LABO.ordinal })
+            Box(if (activeTab == 0) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { AtelierScreen() }
+            Box(if (activeTab == 1) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { MultiBatchScreen() }
+            if (activeTab == Tab.LABO.ordinal) LaboScreen()
         }
     }
 }
