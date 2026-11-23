@@ -19,6 +19,9 @@ static const char* benchEnv(const char* name) { return std::getenv(name); }
 static const char* benchEnv(const char*) { return nullptr; }
 #endif
 
+// Progression de la fusion RAW en cours (une seule fusion à la fois côté application), lue par rawProgress().
+static std::atomic<int> gAlignDone{0}, gAlignTotal{0}, gTileDone{0}, gTileTotal{0};
+
 namespace {
 
 constexpr int kMargin = 2;
@@ -852,6 +855,7 @@ Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobje
     if (env->GetArrayLength(toneArr) < 3) return nullptr;
     const int n = env->GetArrayLength(framesArr);
     if (n < 2 || n > 16 || w < 256 || h < 256 || (w & 1) || (h & 1)) return nullptr;
+    gAlignDone = 0; gAlignTotal = n - 1; gTileDone = 0; gTileTotal = 0;
     if (cfa < 0 || cfa > 3 || factor < 1 || factor > 2 || whiteLevel <= 0) return nullptr;
     if (env->GetArrayLength(blackArr) < 4 || env->GetArrayLength(gainsArr) < 4 || env->GetArrayLength(ccmArr) < 9 ||
         env->GetArrayLength(cropArr) < 4)
@@ -976,6 +980,7 @@ Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobje
                 for (size_t i = 0; i < lf.size(); ++i)
                     lumaQ[k][i] = static_cast<uint16_t>(std::min(std::max(lf[i], 0.0f) * 128.0f + 0.5f, 65535.0f));
                 computeMotion(LR, lf, w2, h2, motions[k], gbws[k], gbhs[k]);
+                gAlignDone.fetch_add(1);
             }
         };
         unsigned na = std::thread::hardware_concurrency();
@@ -1235,6 +1240,7 @@ Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobje
     if (const char* es = benchEnv("PIXR_THREADS")) nthreads = static_cast<unsigned>(std::atoi(es));  // banc de test uniquement
     nthreads = std::min(std::max(nthreads, 1u), 6u);
     nthreads = std::min<unsigned>(nthreads, static_cast<unsigned>(tiles.size()));
+    gTileTotal = static_cast<int>(tiles.size());
     std::atomic<size_t> nextTile{0};
     auto worker = [&]() {
         std::vector<float> buf, lp, dnTmp;
@@ -1242,6 +1248,7 @@ Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobje
             const size_t i = nextTile.fetch_add(1);
             if (i >= tiles.size()) break;
             doTile(tiles[i].first, tiles[i].second, buf, lp, dnTmp);
+            gTileDone.fetch_add(1);
         }
     };
     if (nthreads <= 1) {
@@ -1255,5 +1262,503 @@ Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobje
     if (benchEnv("PIXR_DEBUG")) std::fprintf(stderr, "temps fusion (tuiles, %u fils): %.2f s ; total %.2f s\n", nthreads, std::chrono::duration<double>(std::chrono::steady_clock::now() - T1).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count());
     env->ReleaseIntArrayElements(outArr, out, 0);
     releaseAll();
+    return outArr;
+}
+
+// Progression 0..1 de la fusion RAW en cours : 25 % alignement, 75 % fusion des tuiles.
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_pixr_app_NativeEngine_rawProgress(JNIEnv* /*env*/, jobject /*thiz*/) {
+    const int at = gAlignTotal.load(), tt = gTileTotal.load();
+    const float a = at > 0 ? static_cast<float>(gAlignDone.load()) / at : 0.0f;
+    const float t = tt > 0 ? static_cast<float>(gTileDone.load()) / tt : 0.0f;
+    if (at == 0) return clampf(t, 0.0f, 1.0f);   // traitement sans alignement (photo seule)
+    return clampf(0.25f * a + 0.75f * t, 0.0f, 1.0f);
+}
+
+// Aperçu instantané d'UNE trame RAW (pas de fusion) : superpixels 2x2 moyennés sur des blocs de 2*step pixels,
+// balance des blancs, matrice couleur, exposition automatique, gamma sRGB, contraste et saturation.
+// Sortie ARGB de taille (w / (2*step)) x (h / (2*step)). Sert à afficher la photo dans le Labo dès la prise.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_pixr_app_NativeEngine_rawPreview(JNIEnv* env, jobject /*thiz*/, jshortArray frameArr, jint w, jint h, jint cfa,
+                                          jintArray blackArr, jint whiteLevel, jfloatArray gainsArr, jfloatArray ccmArr,
+                                          jfloatArray toneArr, jint step) {
+    if (!frameArr || !blackArr || !gainsArr || !ccmArr || !toneArr) return nullptr;
+    if (w < 4 || h < 4 || cfa < 0 || cfa > 3 || step < 1 || whiteLevel <= 0) return nullptr;
+    if (env->GetArrayLength(frameArr) < w * h || env->GetArrayLength(blackArr) < 4 || env->GetArrayLength(gainsArr) < 4 ||
+        env->GetArrayLength(ccmArr) < 9 || env->GetArrayLength(toneArr) < 3)
+        return nullptr;
+    jint black[4];
+    jfloat gains[4], ccm[9], tone[3];
+    env->GetIntArrayRegion(blackArr, 0, 4, black);
+    env->GetFloatArrayRegion(gainsArr, 0, 4, gains);
+    env->GetFloatArrayRegion(ccmArr, 0, 9, ccm);
+    env->GetFloatArrayRegion(toneArr, 0, 3, tone);
+    const int blk = 2 * step;
+    const int ow = w / blk, oh = h / blk;
+    if (ow < 1 || oh < 1) return nullptr;
+    jshort* d = env->GetShortArrayElements(frameArr, nullptr);
+    if (!d) return nullptr;
+    const float meanBlack = 0.25f * (black[0] + black[1] + black[2] + black[3]);
+    const float inv = 1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - meanBlack);
+    const float gainByColor[3] = {gains[0], 0.5f * (gains[1] + gains[2]), gains[3]};
+    std::vector<float> rgb(static_cast<size_t>(ow) * oh * 3);
+    for (int oy = 0; oy < oh; ++oy)
+        for (int ox = 0; ox < ow; ++ox) {
+            float acc[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
+            for (int y = oy * blk; y < oy * blk + blk; ++y)
+                for (int x = ox * blk; x < ox * blk + blk; ++x) {
+                    const int pi = ((y & 1) << 1) | (x & 1);
+                    const int col = kCfaColor[cfa][pi];
+                    const float v = (static_cast<float>(static_cast<uint16_t>(d[static_cast<size_t>(y) * w + x])) - black[pi]) * inv;
+                    acc[col] += v * gainByColor[col];
+                    cnt[col] += 1.0f;
+                }
+            float c[3];
+            for (int k = 0; k < 3; ++k) c[k] = cnt[k] > 0 ? acc[k] / cnt[k] : 0.0f;
+            float* o = &rgb[(static_cast<size_t>(oy) * ow + ox) * 3];
+            for (int r = 0; r < 3; ++r) o[r] = std::max(0.0f, ccm[r * 3] * c[0] + ccm[r * 3 + 1] * c[1] + ccm[r * 3 + 2] * c[2]);
+        }
+    env->ReleaseShortArrayElements(frameArr, d, JNI_ABORT);
+    // Exposition automatique douce (même principe que la fusion) : point noir 0,2 %, blanc 99,7 %.
+    std::vector<float> lum(static_cast<size_t>(ow) * oh);
+    for (size_t i = 0; i < lum.size(); ++i) lum[i] = 0.2126f * rgb[i * 3] + 0.7152f * rgb[i * 3 + 1] + 0.0722f * rgb[i * 3 + 2];
+    std::vector<float> srt(lum);
+    const size_t lo = srt.size() * 2 / 1000, hi = std::min(srt.size() - 1, srt.size() * 997 / 1000);
+    std::nth_element(srt.begin(), srt.begin() + lo, srt.end());
+    const float bp = std::min(srt[lo], 0.04f);
+    std::nth_element(srt.begin(), srt.begin() + hi, srt.end());
+    const float wp = std::max(srt[hi], bp + 0.05f);
+    const float gain = std::min(std::max(0.94f / (wp - bp), 1.0f), 2.5f) * std::min(std::max(tone[0], 0.25f), 4.0f);
+    const float contrast = clampf(tone[1], 0.0f, 1.0f), saturation = clampf(tone[2], 0.0f, 2.0f);
+    jintArray outArr = env->NewIntArray(ow * oh);
+    if (!outArr) return nullptr;
+    std::vector<jint> out(static_cast<size_t>(ow) * oh);
+    for (size_t i = 0; i < out.size(); ++i) {
+        float g[3];
+        for (int r = 0; r < 3; ++r) {
+            const float lin = clampf((rgb[i * 3 + r] - bp) * gain, 0.0f, 1.0f);
+            float e = lin <= 0.0031308f ? 12.92f * lin : 1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f;
+            e = clampf(e, 0.0f, 1.0f);
+            g[r] = e + contrast * (e * e * (3.0f - 2.0f * e) - e);
+        }
+        const float yl = 0.2126f * g[0] + 0.7152f * g[1] + 0.0722f * g[2];
+        uint32_t c[3];
+        for (int r = 0; r < 3; ++r) c[r] = static_cast<uint32_t>(clampf(yl + saturation * (g[r] - yl), 0.0f, 1.0f) * 255.0f + 0.5f);
+        out[i] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
+    }
+    env->SetIntArrayRegion(outArr, 0, ow * oh, out.data());
+    return outArr;
+}
+
+// =============================================================================================
+// Amélioration des photos de la galerie (cœur de PixR) : fusion de rafale JPEG et amélioration
+// automatique d'une photo seule. 100 % déterministe ; un garde-fou de fidélité borne chaque
+// modification locale au niveau du bruit mesuré : rien d'autre que du bruit ou des artefacts
+// ne peut être modifié, aucun détail ne peut être créé.
+// =============================================================================================
+namespace {
+
+inline float lumaArgb(uint32_t c) {
+    return 0.299f * ((c >> 16) & 0xFF) + 0.587f * ((c >> 8) & 0xFF) + 0.114f * (c & 0xFF);
+}
+
+// Estimation du bruit (Immerkær) sur la luminance, en ignorant les 25 % de pixels les plus texturés.
+float estimateNoise(const std::vector<float>& L, int w, int h) {
+    if (w < 8 || h < 8) return 0.0f;
+    std::vector<float> resp, grad;
+    resp.reserve(static_cast<size_t>(w) * h / 4);
+    grad.reserve(resp.capacity());
+    for (int y = 1; y < h - 1; y += 2)
+        for (int x = 1; x < w - 1; x += 2) {
+            const float* p = &L[static_cast<size_t>(y) * w + x];
+            const float v = p[-w - 1] - 2 * p[-w] + p[-w + 1] - 2 * p[-1] + 4 * p[0] - 2 * p[1] + p[w - 1] - 2 * p[w] + p[w + 1];
+            resp.push_back(std::fabs(v));
+            grad.push_back(std::fabs(p[1] - p[-1]) + std::fabs(p[w] - p[-w]));
+        }
+    // On ne garde que le tiers le moins texturé : une texture fine (herbe) n'est pas du bruit, et une photo propre
+    // doit être mesurée propre (banc : 0,13 sur une photo sans bruit), sinon on la débruiterait pour rien.
+    std::vector<float> g(grad);
+    const size_t q = g.size() / 3;
+    std::nth_element(g.begin(), g.begin() + q, g.end());
+    const float gcut = g[q];
+    double acc = 0.0;
+    size_t n = 0;
+    for (size_t i = 0; i < resp.size(); ++i)
+        if (grad[i] <= gcut) { acc += resp[i]; ++n; }
+    if (n == 0) return 0.0f;
+    return static_cast<float>(std::sqrt(3.14159265 / 2.0) * acc / (6.0 * n));
+}
+
+// Blocs JPEG : rapport des écarts aux frontières de 8 px sur les écarts internes (1 = aucun bloc visible).
+float estimateBlockiness(const std::vector<float>& L, int w, int h) {
+    double bnd = 0, in = 0;
+    long nb = 0, ni = 0;
+    for (int y = 0; y < h; y += 2)
+        for (int x = 1; x < w - 1; ++x) {
+            const float d = std::fabs(L[static_cast<size_t>(y) * w + x + 1] - L[static_cast<size_t>(y) * w + x]);
+            if ((x & 7) == 7) { bnd += d; ++nb; } else if ((x & 7) == 3) { in += d; ++ni; }
+        }
+    for (int y = 1; y < h - 1; ++y)
+        for (int x = 0; x < w; x += 2) {
+            const float d = std::fabs(L[static_cast<size_t>(y + 1) * w + x] - L[static_cast<size_t>(y) * w + x]);
+            if ((y & 7) == 7) { bnd += d; ++nb; } else if ((y & 7) == 3) { in += d; ++ni; }
+        }
+    if (nb == 0 || ni == 0 || in <= 1e-6) return 1.0f;
+    return static_cast<float>((bnd / nb + 0.25) / (in / ni + 0.25));
+}
+
+void lumaPlaneArgb(const jint* px, int w, int h, std::vector<float>& L) {
+    L.resize(static_cast<size_t>(w) * h);
+    for (size_t i = 0; i < L.size(); ++i) L[i] = lumaArgb(static_cast<uint32_t>(px[i]));
+}
+
+// Courbe de tonalité GLOBALE et monotone (niveaux noir/blanc, contraste doux, saturation) : elle ne déplace
+// ni ne crée aucun contenu, elle change seulement l'échelle des valeurs.
+struct Tone {
+    float black = 0, white = 255, contrast = 0, saturation = 1;
+    void apply(float* rgb) const {
+        const float inv = 1.0f / std::max(white - black, 1.0f);
+        float g[3];
+        for (int c = 0; c < 3; ++c) {
+            const float x = clampf((rgb[c] - black) * inv, 0.0f, 1.0f);
+            g[c] = x + contrast * (x * x * (3.0f - 2.0f * x) - x);
+        }
+        const float y = 0.299f * g[0] + 0.587f * g[1] + 0.114f * g[2];
+        for (int c = 0; c < 3; ++c) rgb[c] = clampf(y + saturation * (g[c] - y), 0.0f, 1.0f) * 255.0f;
+    }
+};
+
+template <typename F>
+void parallelTiles(int64_t ow, int64_t oh, int tileSize, F&& fn) {
+    std::vector<std::pair<int64_t, int64_t>> tiles;
+    for (int64_t ty = 0; ty < oh; ty += tileSize)
+        for (int64_t tx = 0; tx < ow; tx += tileSize) tiles.emplace_back(tx, ty);
+    gTileDone = 0;
+    gTileTotal = static_cast<int>(tiles.size());
+    unsigned nt = std::min(std::max(std::thread::hardware_concurrency(), 1u), 6u);
+    if (const char* es = benchEnv("PIXR_THREADS")) nt = static_cast<unsigned>(std::max(1, std::atoi(es)));
+    nt = std::min<unsigned>(nt, static_cast<unsigned>(tiles.size()));
+    std::atomic<size_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= tiles.size()) break;
+            fn(tiles[i].first, tiles[i].second);
+            gTileDone.fetch_add(1);
+        }
+    };
+    if (nt <= 1) { worker(); return; }
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& th : pool) th.join();
+}
+
+}  // namespace
+
+// Analyse d'une photo : [bruit (σ, 0..255), blocs JPEG (rapport), noir 0,5 %, blanc 99,5 %, saturation moyenne 0..1,
+// part de fond clair, part d'encre sombre, part de pixels texturés].
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_pixr_app_NativeEngine_analyzeImage(JNIEnv* env, jobject /*thiz*/, jintArray srcArr, jint w, jint h) {
+    if (!srcArr || w < 16 || h < 16 || env->GetArrayLength(srcArr) < w * h) return nullptr;
+    jint* px = env->GetIntArrayElements(srcArr, nullptr);
+    if (!px) return nullptr;
+    std::vector<float> L;
+    lumaPlaneArgb(px, w, h, L);
+    double sat = 0;
+    for (size_t i = 0; i < L.size(); i += 3) {
+        const uint32_t c = static_cast<uint32_t>(px[i]);
+        const int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+        const int mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+        sat += mx > 0 ? static_cast<double>(mx - mn) / mx : 0.0;
+    }
+    env->ReleaseIntArrayElements(srcArr, px, JNI_ABORT);
+    const float noise = estimateNoise(L, w, h);
+    const float blocks = estimateBlockiness(L, w, h);
+    std::vector<float> s;
+    for (size_t i = 0; i < L.size(); i += 3) s.push_back(L[i]);
+    std::vector<float> s2(s);
+    const size_t lo = s.size() * 5 / 1000, hi = std::min(s.size() - 1, s.size() * 995 / 1000);
+    std::nth_element(s.begin(), s.begin() + lo, s.end());
+    const float p0 = s[lo];
+    std::nth_element(s2.begin(), s2.begin() + hi, s2.end());
+    const float p1 = s2[hi];
+    long bright = 0, dark = 0, textured = 0, cnt = 0;
+    const float mid = 0.5f * (p0 + p1);
+    for (int y = 1; y < h - 1; y += 3)
+        for (int x = 1; x < w - 1; x += 3) {
+            const size_t i = static_cast<size_t>(y) * w + x;
+            const float v = L[i];
+            if (v > mid + 0.25f * (p1 - p0)) ++bright;
+            if (v < mid - 0.25f * (p1 - p0)) ++dark;
+            if (std::fabs(L[i + 1] - L[i - 1]) + std::fabs(L[i + w] - L[i - w]) > 6.0f * std::max(noise, 1.0f)) ++textured;
+            ++cnt;
+        }
+    const float out[8] = {noise, blocks, p0, p1, static_cast<float>(sat / std::max<size_t>(1, L.size() / 3)),
+                          static_cast<float>(bright) / std::max(1L, cnt), static_cast<float>(dark) / std::max(1L, cnt),
+                          static_cast<float>(textured) / std::max(1L, cnt)};
+    jfloatArray res = env->NewFloatArray(8);
+    if (res) env->SetFloatArrayRegion(res, 0, 8, out);
+    return res;
+}
+
+// Amélioration automatique d'une photo seule, à résolution d'origine.
+// params : [σ bruit (0..255), déblocage 0..1, débruitage 0..1, noir, blanc, contraste 0..1, saturation, accentuation,
+//           garde-fou k (multiple de σ ; 0 = désactivé)].
+// Garde-fou : la modification locale (hors courbe de tonalité globale) est bornée à ±max(k·σ, 2) niveaux en
+// luminance, + 6 niveaux si déblocage ; au-delà, on revient à l'original. Aucun contenu nouveau n'est possible.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_pixr_app_NativeEngine_autoEnhance(JNIEnv* env, jobject /*thiz*/, jintArray srcArr, jint w, jint h, jfloatArray parArr) {
+    if (!srcArr || !parArr || w < 16 || h < 16 || env->GetArrayLength(srcArr) < w * h || env->GetArrayLength(parArr) < 9)
+        return nullptr;
+    if (static_cast<int64_t>(w) * h > 60000000LL) return nullptr;
+    jfloat par[9];
+    env->GetFloatArrayRegion(parArr, 0, 9, par);
+    const float sigma = clampf(par[0], 0.0f, 40.0f), deblock = clampf(par[1], 0.0f, 1.0f), denoise = clampf(par[2], 0.0f, 1.0f);
+    Tone tone;
+    tone.black = par[3]; tone.white = par[4]; tone.contrast = clampf(par[5], 0.0f, 1.0f); tone.saturation = clampf(par[6], 0.0f, 2.0f);
+    const float sharpen = clampf(par[7], 0.0f, 2.0f), guardK = clampf(par[8], 0.0f, 10.0f);
+    jint* px = env->GetIntArrayElements(srcArr, nullptr);
+    if (!px) return nullptr;
+    jintArray outArr = env->NewIntArray(w * h);
+    if (!outArr) { env->ReleaseIntArrayElements(srcArr, px, JNI_ABORT); return nullptr; }
+    std::vector<jint> out(static_cast<size_t>(w) * h);
+    const float guardT = std::max(guardK * sigma, 2.0f) + (deblock > 0.0f ? 6.0f * deblock : 0.0f);
+    const float sharpTau = 1.5f + 2.0f * sigma;
+    gAlignDone = 0; gAlignTotal = 0;
+    constexpr int kTile = 256, kHalo = 6;
+    parallelTiles(w, h, kTile, [&](int64_t tx, int64_t ty) {
+        const int tw = static_cast<int>(std::min<int64_t>(kTile, w - tx)), th = static_cast<int>(std::min<int64_t>(kTile, h - ty));
+        const int rx0 = std::max<int>(0, static_cast<int>(tx) - kHalo), ry0 = std::max<int>(0, static_cast<int>(ty) - kHalo);
+        const int rx1 = std::min<int>(w, static_cast<int>(tx) + tw + kHalo), ry1 = std::min<int>(h, static_cast<int>(ty) + th + kHalo);
+        const int rw = rx1 - rx0, rh = ry1 - ry0;
+        std::vector<float> orig(static_cast<size_t>(rw) * rh * 3), buf, tmp, lp;
+        for (int y = 0; y < rh; ++y)
+            for (int x = 0; x < rw; ++x) {
+                const uint32_t c = static_cast<uint32_t>(px[static_cast<size_t>(ry0 + y) * w + rx0 + x]);
+                float* o = &orig[(static_cast<size_t>(y) * rw + x) * 3];
+                o[0] = static_cast<float>((c >> 16) & 0xFF); o[1] = static_cast<float>((c >> 8) & 0xFF); o[2] = static_cast<float>(c & 0xFF);
+            }
+        buf = orig;
+        if (deblock > 0.0f) bilateralDenoiseRgb(buf, rw, rh, clampf(0.35f + 0.5f * deblock, 0.0f, 1.0f), tmp);
+        if (denoise > 0.0f) bilateralDenoiseRgb(buf, rw, rh, denoise, tmp);
+        if (sharpen > 0.0f) {
+            lp.assign(buf.size(), 0.0f);
+            blur3x3(buf, rw, rh, lp);
+            std::vector<float> sharp(buf);
+            for (int y = 0; y < rh; ++y)
+                for (int x = 0; x < rw; ++x)
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const size_t i = (static_cast<size_t>(y) * rw + x) * 3 + ch;
+                        float mn = 255.0f, mx = 0.0f;
+                        for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, rh - 1); ++yy)
+                            for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, rw - 1); ++xx) {
+                                const float q = buf[(static_cast<size_t>(yy) * rw + xx) * 3 + ch];
+                                mn = std::min(mn, q); mx = std::max(mx, q);
+                            }
+                        const float dd = buf[i] - lp[i];
+                        sharp[i] = clampf(buf[i] + sharpen * dd * (std::fabs(dd) / (std::fabs(dd) + sharpTau)), mn - 1.0f, mx + 1.0f);
+                    }
+            buf.swap(sharp);
+        }
+        for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x) {
+                const size_t bi = (static_cast<size_t>(ty - ry0 + y) * rw + (tx - rx0 + x)) * 3;
+                float v[3] = {buf[bi], buf[bi + 1], buf[bi + 2]};
+                if (guardK > 0.0f) {
+                    // Garde-fou de fidélité, appliqué à la luminance ET à chaque canal.
+                    const float* o = &orig[bi];
+                    const float dl = (0.299f * (v[0] - o[0]) + 0.587f * (v[1] - o[1]) + 0.114f * (v[2] - o[2]));
+                    const float scale = std::fabs(dl) > guardT ? guardT / std::fabs(dl) : 1.0f;
+                    for (int c = 0; c < 3; ++c) v[c] = o[c] + clampf((v[c] - o[c]) * scale, -1.5f * guardT, 1.5f * guardT);
+                }
+                tone.apply(v);
+                uint32_t c[3];
+                for (int k = 0; k < 3; ++k) c[k] = static_cast<uint32_t>(clampf(v[k], 0.0f, 255.0f) + 0.5f);
+                out[static_cast<size_t>(ty + y) * w + tx + x] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
+            }
+    });
+    env->ReleaseIntArrayElements(srcArr, px, JNI_ABORT);
+    env->SetIntArrayRegion(outArr, 0, w * h, out.data());
+    return outArr;
+}
+
+// Fusion d'une rafale de photos (galerie / appareil photo du téléphone), 2 à 12 images ARGB de même taille,
+// la première servant de référence. Comme la fusion RAW : alignement sous-pixel (global + local), rejet du
+// mouvement adapté au bruit, régression à noyau adaptatif sur la grille de sortie (vraie super-résolution
+// quand les photos sont légèrement décalées), débruitage résiduel et accentuation à seuil.
+// params : [σ bruit (0 = estimé), accentuation, débruitage 0..1 (négatif = auto)]. factor : 1 ou 2.
+extern "C" JNIEXPORT jintArray JNICALL
+Java_com_pixr_app_NativeEngine_fuseBurst(JNIEnv* env, jobject /*thiz*/, jobjectArray framesArr, jint w, jint h, jint factor,
+                                         jfloatArray parArr) {
+    if (!framesArr || !parArr || w < 64 || h < 64 || factor < 1 || factor > 2 || env->GetArrayLength(parArr) < 3) return nullptr;
+    const int n = env->GetArrayLength(framesArr);
+    if (n < 2 || n > 12) return nullptr;
+    const int64_t ow = static_cast<int64_t>(w) * factor, oh = static_cast<int64_t>(h) * factor;
+    if (ow * oh > 50000000LL) return nullptr;
+    jfloat par[3];
+    env->GetFloatArrayRegion(parArr, 0, 3, par);
+
+    std::vector<jintArray> arrs(n, nullptr);
+    std::vector<jint*> px(n, nullptr);
+    auto releaseAll = [&]() {
+        for (int k = 0; k < n; ++k)
+            if (px[k]) env->ReleaseIntArrayElements(arrs[k], px[k], JNI_ABORT);
+    };
+    for (int k = 0; k < n; ++k) {
+        arrs[k] = static_cast<jintArray>(env->GetObjectArrayElement(framesArr, k));
+        if (!arrs[k] || env->GetArrayLength(arrs[k]) < w * h) { releaseAll(); return nullptr; }
+        px[k] = env->GetIntArrayElements(arrs[k], nullptr);
+        if (!px[k]) { releaseAll(); return nullptr; }
+    }
+    gAlignDone = 0; gAlignTotal = n - 1; gTileDone = 0; gTileTotal = 0;
+
+    std::vector<std::vector<float>> L(n);
+    lumaPlaneArgb(px[0], w, h, L[0]);
+    const float sigma = par[0] > 0.0f ? par[0] : std::max(estimateNoise(L[0], w, h), 0.5f);
+    std::vector<std::vector<Motion>> motions(n);
+    int gbw = 0, gbh = 0;
+    {
+        std::vector<int> gws(n, 0), ghs(n, 0);
+        std::atomic<int> nextF{1};
+        auto aw = [&]() {
+            for (;;) {
+                const int k = nextF.fetch_add(1);
+                if (k >= n) break;
+                lumaPlaneArgb(px[k], w, h, L[k]);
+                computeMotion(L[0], L[k], w, h, motions[k], gws[k], ghs[k]);
+                gAlignDone.fetch_add(1);
+            }
+        };
+        unsigned na = std::min(std::max(std::thread::hardware_concurrency(), 1u), 4u);
+        na = std::min<unsigned>(na, static_cast<unsigned>(n - 1));
+        std::vector<std::thread> pool;
+        for (unsigned t = 1; t < na; ++t) pool.emplace_back(aw);
+        aw();
+        for (auto& th : pool) th.join();
+        gbw = gws[1]; gbh = ghs[1];
+    }
+
+    // Niveau de détail par pixel source (gradient de la référence comparé au bruit) -> largeur du noyau.
+    constexpr int kLevels = 6, kLutN = 512;
+    const float sigFlat = factor == 2 ? 0.70f : 0.75f, sigDetail = factor == 2 ? 0.40f : 0.36f;
+    std::vector<float> wlk(static_cast<size_t>(kLevels) * kLutN);
+    float cut2[kLevels];
+    for (int l = 0; l < kLevels; ++l) {
+        const float sg = sigFlat + (sigDetail - sigFlat) * static_cast<float>(l) / (kLevels - 1);
+        for (int i = 0; i < kLutN; ++i) wlk[static_cast<size_t>(l) * kLutN + i] = std::exp(-(static_cast<float>(i) / 128.0f) / (2.0f * sg * sg));
+        cut2[l] = std::min(4.0f, 11.0f * sg * sg);
+    }
+    std::vector<uint8_t> level(static_cast<size_t>(w) * h, 0);
+    {
+        // Détail mesuré sur la référence NON lissée (un lissage effacerait les textures fines comme l'herbe),
+        // avec des seuils tirés du bruit estimé.
+        const std::vector<float>& s = L[0];
+        const float gLo = 0.9f * sigma + 0.3f, gHi = gLo + 2.0f * sigma + 2.5f;
+        for (int y = 1; y < h - 1; ++y)
+            for (int x = 1; x < w - 1; ++x) {
+                const size_t i = static_cast<size_t>(y) * w + x;
+                const float g = 0.5f * (std::fabs(s[i + 1] - s[i - 1]) + std::fabs(s[i + w] - s[i - w]));
+                level[i] = static_cast<uint8_t>(clampf((g - gLo) / (gHi - gLo), 0.0f, 1.0f) * (kLevels - 1) + 0.5f);
+            }
+    }
+    const float rejectT = clampf(4.0f * sigma + 5.0f, 6.0f, 32.0f);
+    const float sharpen = clampf(par[1], 0.0f, 2.0f) * (factor == 2 ? 1.25f : 1.0f);
+    const float residual = sigma / std::sqrt(static_cast<float>(n));
+    const float denoise = par[2] >= 0.0f ? clampf(par[2], 0.0f, 1.0f) : clampf(0.08f * residual, 0.0f, 0.6f);
+    const float sharpTau = 1.5f + 2.0f * residual + 6.0f * denoise;
+    const float invF = 1.0f / static_cast<float>(factor);
+
+    jintArray outArr = env->NewIntArray(static_cast<jsize>(ow * oh));
+    if (!outArr) { releaseAll(); return nullptr; }
+    std::vector<jint> out(static_cast<size_t>(ow * oh));
+    constexpr int kTile = 192, kHalo = 3;
+    parallelTiles(ow, oh, kTile, [&](int64_t tx, int64_t ty) {
+        const int tw = static_cast<int>(std::min<int64_t>(kTile, ow - tx)), th = static_cast<int>(std::min<int64_t>(kTile, oh - ty));
+        const int rx0 = static_cast<int>(std::max<int64_t>(0, tx - kHalo)), ry0 = static_cast<int>(std::max<int64_t>(0, ty - kHalo));
+        const int rx1 = static_cast<int>(std::min<int64_t>(ow, tx + tw + kHalo)), ry1 = static_cast<int>(std::min<int64_t>(oh, ty + th + kHalo));
+        const int rw = rx1 - rx0, rh = ry1 - ry0;
+        std::vector<float> buf(static_cast<size_t>(rw) * rh * 3), tmp, lp;
+        for (int y = 0; y < rh; ++y) {
+            const float sy = (static_cast<float>(ry0 + y) + 0.5f) * invF - 0.5f;
+            const int by = std::min(std::max(static_cast<int>(std::max(sy, 0.0f)) / kFineBlock, 0), gbh - 1);
+            for (int x = 0; x < rw; ++x) {
+                const float sx = (static_cast<float>(rx0 + x) + 0.5f) * invF - 0.5f;
+                const int bx = std::min(std::max(static_cast<int>(std::max(sx, 0.0f)) / kFineBlock, 0), gbw - 1);
+                const int cx = std::min(std::max(static_cast<int>(sx + 0.5f), 0), w - 1), cy = std::min(std::max(static_cast<int>(sy + 0.5f), 0), h - 1);
+                const int lvl = level[static_cast<size_t>(cy) * w + cx];
+                const float refL = bilin(L[0].data(), w, h, sx, sy);
+                float acc[3] = {0, 0, 0}, ws = 0.0f;
+                auto gather = [&](const float* lut, float cutL) {
+                    acc[0] = acc[1] = acc[2] = 0.0f; ws = 0.0f;
+                    for (int k = 0; k < n; ++k) {
+                        float qx = sx, qy = sy, wk = 1.0f;
+                        if (k > 0) {
+                            const Motion& m = motions[k][static_cast<size_t>(by) * gbw + bx];
+                            if (!m.ok) continue;
+                            qx += m.dx; qy += m.dy;
+                            if (qx < 0.0f || qy < 0.0f || qx > w - 1.0f || qy > h - 1.0f) continue;
+                            const float d = std::fabs(bilin(L[k].data(), w, h, qx, qy) - refL);
+                            if (d >= rejectT) continue;
+                            const float q = d / rejectT;
+                            wk = (1.0f - q * q) * m.q;
+                        }
+                        const int ix = static_cast<int>(std::floor(qx)), iy = static_cast<int>(std::floor(qy));
+                        for (int yy = std::max(iy - 1, 0); yy <= std::min(iy + 2, h - 1); ++yy) {
+                            const float dy = static_cast<float>(yy) - qy, dy2 = dy * dy;
+                            if (dy2 >= cutL) continue;
+                            const jint* row = px[k] + static_cast<size_t>(yy) * w;
+                            for (int xx = std::max(ix - 1, 0); xx <= std::min(ix + 2, w - 1); ++xx) {
+                                const float dx = static_cast<float>(xx) - qx, d2 = dx * dx + dy2;
+                                if (d2 >= cutL) continue;
+                                const float wg = wk * lut[static_cast<int>(d2 * 128.0f)];
+                                const uint32_t c = static_cast<uint32_t>(row[xx]);
+                                acc[0] += wg * ((c >> 16) & 0xFF); acc[1] += wg * ((c >> 8) & 0xFF); acc[2] += wg * (c & 0xFF);
+                                ws += wg;
+                            }
+                        }
+                    }
+                };
+                gather(&wlk[static_cast<size_t>(lvl) * kLutN], cut2[lvl]);
+                if (ws < 0.05f) gather(&wlk[0], cut2[0]);
+                float* o = &buf[(static_cast<size_t>(y) * rw + x) * 3];
+                if (ws > 1e-6f) { o[0] = acc[0] / ws; o[1] = acc[1] / ws; o[2] = acc[2] / ws; }
+                else {
+                    const uint32_t c = static_cast<uint32_t>(px[0][static_cast<size_t>(cy) * w + cx]);
+                    o[0] = (c >> 16) & 0xFF; o[1] = (c >> 8) & 0xFF; o[2] = c & 0xFF;
+                }
+            }
+        }
+        if (denoise > 0.0f) bilateralDenoiseRgb(buf, rw, rh, denoise, tmp);
+        if (sharpen > 0.0f) { lp.assign(buf.size(), 0.0f); blur3x3(buf, rw, rh, lp); }
+        for (int y = 0; y < th; ++y)
+            for (int x = 0; x < tw; ++x) {
+                const size_t bi = (static_cast<size_t>(ty - ry0 + y) * rw + (tx - rx0 + x)) * 3;
+                float lmin[3] = {255.0f, 255.0f, 255.0f}, lmax[3] = {0.0f, 0.0f, 0.0f};
+                if (sharpen > 0.0f) {
+                    const int by0 = static_cast<int>(ty - ry0 + y), bx0 = static_cast<int>(tx - rx0 + x);
+                    for (int yy = std::max(by0 - 1, 0); yy <= std::min(by0 + 1, rh - 1); ++yy)
+                        for (int xx = std::max(bx0 - 1, 0); xx <= std::min(bx0 + 1, rw - 1); ++xx)
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float q = buf[(static_cast<size_t>(yy) * rw + xx) * 3 + ch];
+                                lmin[ch] = std::min(lmin[ch], q);
+                                lmax[ch] = std::max(lmax[ch], q);
+                            }
+                }
+                uint32_t c[3];
+                for (int ch = 0; ch < 3; ++ch) {
+                    float v = buf[bi + ch];
+                    if (sharpen > 0.0f) {
+                        const float dd = v - lp[bi + ch];
+                        v += sharpen * dd * (std::fabs(dd) / (std::fabs(dd) + sharpTau));
+                        v = clampf(v, lmin[ch] - 1.0f, lmax[ch] + 1.0f);   // anti-halo : pas de dépassement local
+                    }
+                    c[ch] = static_cast<uint32_t>(clampf(v, 0.0f, 255.0f) + 0.5f);
+                }
+                out[static_cast<size_t>(ty + y) * ow + tx + x] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
+            }
+    });
+    releaseAll();
+    env->SetIntArrayRegion(outArr, 0, static_cast<jsize>(ow * oh), out.data());
     return outArr;
 }

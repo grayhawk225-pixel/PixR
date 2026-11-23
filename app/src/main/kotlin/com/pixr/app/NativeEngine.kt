@@ -32,4 +32,31 @@ object NativeEngine {
         gains: FloatArray, ccm: FloatArray, factor: Int, cropRect: IntArray, textMode: Boolean,
         tone: FloatArray
     ): IntArray?
+
+    /** Progression 0..1 de la fusion RAW en cours (alignement puis tuiles). */
+    external fun rawProgress(): Float
+
+    /**
+     * Aperçu instantané d'une seule trame RAW (sans fusion), réduit d'un facteur 2×[step] :
+     * retourne des pixels ARGB de taille (w / (2·step)) × (h / (2·step)), ou null.
+     */
+    external fun rawPreview(
+        frame: ShortArray, w: Int, h: Int, cfa: Int, blackLevels: IntArray, whiteLevel: Int,
+        gains: FloatArray, ccm: FloatArray, tone: FloatArray, step: Int
+    ): IntArray?
+
+    /**
+     * Fusion d'une rafale de photos ARGB (2 à 12, même taille w×h, la première = référence), sortie ×[factor] (1 ou 2).
+     * [params] : [σ du bruit (0 = estimé), accentuation, débruitage 0..1 (négatif = automatique)].
+     */
+    external fun fuseBurst(frames: Array<IntArray>, w: Int, h: Int, factor: Int, params: FloatArray): IntArray?
+
+    /**
+     * Amélioration d'une photo seule à sa résolution d'origine. [params] : [σ bruit, déblocage, débruitage, noir, blanc,
+     * contraste, saturation, accentuation, garde-fou k]. Le garde-fou borne toute modification locale à ±k·σ.
+     */
+    external fun autoEnhance(src: IntArray, w: Int, h: Int, params: FloatArray): IntArray?
+
+    /** Analyse : [bruit σ, blocs JPEG, noir 0,5 %, blanc 99,5 %, saturation moyenne, fond clair, encre sombre, part texturée]. */
+    external fun analyzeImage(src: IntArray, w: Int, h: Int): FloatArray?
 }

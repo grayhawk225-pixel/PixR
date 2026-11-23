@@ -126,7 +126,7 @@ fun MultiBatchScreen() {
                         if (b.width != w || b.height != h) b = Bitmap.createScaledBitmap(b, w, h, true)
                         frames += ImageIO.pixels(b)
                     }
-                    val out = NativeEngine.fuse(frames.toTypedArray(), w, h, grain) ?: error("Échec de la fusion native")
+                    val out = NativeEngine.fuseBurst(frames.toTypedArray(), w, h, 2, floatArrayOf(0f, BurstPlan.sharpen(2) * (0.5f + grain / 100f), -1f)) ?: error("Échec de la fusion native")
                     ref to Bitmap.createBitmap(out, w * 2, h * 2, Bitmap.Config.ARGB_8888)
                 }
             }

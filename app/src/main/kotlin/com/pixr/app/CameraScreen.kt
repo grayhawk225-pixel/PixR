@@ -39,18 +39,16 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Error
-import androidx.compose.material.icons.rounded.HourglassTop
+import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -63,7 +61,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -84,14 +81,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.work.WorkInfo
-import androidx.work.WorkManager
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @Composable
-fun CameraScreen(onOpenAtelier: () -> Unit) {
+fun CameraScreen(onOpenAtelier: () -> Unit, onOpenLabo: () -> Unit) {
     val context = LocalContext.current
     val info = remember { runCatching { CameraBurstController.detect(context) }.getOrNull() }
     var hasPermission by remember {
@@ -122,7 +114,7 @@ fun CameraScreen(onOpenAtelier: () -> Unit) {
                     ) { Text("Ouvrir les réglages de l'application") }
                 }
             )
-            else -> LiveCamera(info, onOpenAtelier)
+            else -> LiveCamera(info, onOpenLabo)
         }
     }
 }
@@ -179,7 +171,7 @@ private fun StabilityIndicator() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) {
+private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenLabo: () -> Unit) {
     val context = LocalContext.current
     var texture by remember { mutableStateOf<SurfaceTexture?>(null) }
     var resumed by remember { mutableStateOf(true) }
@@ -198,17 +190,12 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
     var sharpness by remember {
         mutableStateOf(Sharpness.entries.firstOrNull { it.name == prefs.getString("sharp", null) } ?: Sharpness.CRISP)
     }
-    // Développement différé par défaut sur RAW : prise rapide, fusion et débruitage poussés en arrière-plan.
-    var deferred by remember { mutableStateOf(info.strategy == CaptureStrategy.RAW && prefs.getBoolean("deferred", true)) }
-    var showDevelop by remember { mutableStateOf(false) }
-    var queued by remember { mutableIntStateOf(RawJobStore.pending(context).size) }
-    val workInfos by WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow("pixr_develop").collectAsState(initial = emptyList())
-    val running = workInfos.any { it.state == WorkInfo.State.RUNNING }
+    val laboItems by LaboProcessor.items.collectAsState()
+    val queued = laboItems.count { it.status == LaboStatus.PENDING || it.status == LaboStatus.RUNNING }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    LaunchedEffect(workInfos) { queued = RawJobStore.pending(context).size }
     // Demande unique de la permission de notification (Android 13+) : sert à prévenir quand un développement est fini.
     LaunchedEffect(Unit) {
-        if (deferred && android.os.Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("notif_asked", false) &&
+        if (info.strategy == CaptureStrategy.RAW && android.os.Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("notif_asked", false) &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             prefs.edit().putBoolean("notif_asked", true).apply()
@@ -235,7 +222,6 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
             c.setExposureBias(ev)
             c.look = look
             c.sharpness = sharpness
-            c.deferred = deferred
             c.start(t) { status = UiStatus(it, StatusKind.ERROR); busy = false }
             controller = c
         }
@@ -294,7 +280,7 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
             val t = thumb
             Box(
                 Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .clickable(enabled = t != null, role = Role.Button, onClickLabel = "Ouvrir l'Atelier") { onOpenAtelier() },
+                    .clickable(role = Role.Button, onClickLabel = "Ouvrir le Labo") { onOpenLabo() },
                 contentAlignment = Alignment.Center
             ) {
                 if (t != null) Image(t.asImageBitmap(), "Dernière photo capturée", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -308,7 +294,6 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
                         val started = controller?.capture(zoom, textMode) { out ->
                             busy = false
                             status = UiStatus(out.message, if (out.success) StatusKind.SUCCESS else StatusKind.ERROR)
-                            queued = RawJobStore.pending(context).size
                             if (out.thumbnail != null) thumb = out.thumbnail
                         } ?: false
                         if (started) { busy = true; status = UiStatus("Rafale en cours…") }
@@ -318,9 +303,9 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
             ) {
                 if (busy) Icon(Icons.Outlined.PhotoCamera, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(onClick = { showDevelop = true }, modifier = Modifier.size(56.dp)) {
+            IconButton(onClick = onOpenLabo, modifier = Modifier.size(56.dp)) {
                 BadgedBox(badge = { if (queued > 0) Badge { Text("$queued") } }) {
-                    Icon(Icons.Rounded.HourglassTop, contentDescription = "Développements en arrière-plan : $queued en attente")
+                    Icon(Icons.Outlined.Science, contentDescription = "Labo : $queued photo(s) en traitement")
                 }
             }
         }
@@ -348,68 +333,13 @@ private fun ColumnScope.LiveCamera(info: CameraInfo, onOpenAtelier: () -> Unit) 
                 )
                 SectionLabel("Style")
                 ChoiceRow(RenderLook.entries, look, { it.label }, { look = it; controller?.look = it; prefs.edit().putString("look", it.name).apply() })
-                SectionLabel("Qualité maximale")
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Développement différé", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Prend jusqu'à 12 trames selon la mémoire, puis fusionne et débruite plus fort en arrière-plan (batterie non faible requise). Réservé au RAW.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = deferred,
-                        onCheckedChange = {
-                            deferred = it
-                            controller?.deferred = it
-                            prefs.edit().putBoolean("deferred", it).apply()
-                            if (it && android.os.Build.VERSION.SDK_INT >= 33 &&
-                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                            ) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        },
-                        enabled = info.strategy == CaptureStrategy.RAW
-                    )
-                }
                 SectionLabel("Netteté")
                 ChoiceRow(Sharpness.entries, sharpness, { it.label }, { sharpness = it; controller?.sharpness = it; prefs.edit().putString("sharp", it.name).apply() })
                 Text(
-                    "Le point noir, le contraste et la saturation sont appliqués à la fusion RAW ; l'exposition agit aussi sur le viseur.",
+                    "Chaque photo RAW part au Labo, où ses images sont fusionnées, débruitées puis rendues avec ces réglages ; l'exposition agit aussi sur le viseur.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-        }
-    }
-
-    if (showDevelop) {
-        val log = remember(showDevelop, workInfos, queued) { DevelopLog.recent(context) }
-        ModalBottomSheet(
-            onDismissRequest = { showDevelop = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-        ) {
-            Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Développements", style = MaterialTheme.typography.titleLarge)
-                StatusLine(
-                    UiStatus(
-                        when {
-                            running -> "Développement en cours… $queued rafale(s) restante(s)."
-                            queued > 0 -> "$queued rafale(s) en attente (reprise quand la batterie et la température le permettent)."
-                            else -> "Aucune rafale en attente."
-                        }
-                    )
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                if (log.isEmpty()) {
-                    Text("Aucun développement terminé pour l'instant.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    val fmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
-                    log.forEach { e ->
-                        Text(fmt.format(Date(e.time)), style = MaterialTheme.typography.labelMedium.tnum(), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        StatusLine(UiStatus(e.message, if (e.ok) StatusKind.SUCCESS else StatusKind.ERROR))
-                    }
-                }
             }
         }
     }

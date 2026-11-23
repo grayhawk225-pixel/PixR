@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +38,8 @@ import androidx.compose.ui.unit.dp
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Reprend la file du Labo (photos en attente, traitements interrompus, rafales de la version précédente).
+        LaboProcessor.start(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -51,12 +55,13 @@ class MainActivity : ComponentActivity() {
 private enum class Tab(val label: String, val icon: ImageVector, val iconSelected: ImageVector) {
     ATELIER("Atelier", Icons.Outlined.Tune, Icons.Rounded.Tune),
     MULTI("Multi & Lot", Icons.Outlined.Collections, Icons.Rounded.Collections),
+    LABO("Labo", Icons.Outlined.Science, Icons.Rounded.Science),
     CAMERA("Caméra", Icons.Outlined.PhotoCamera, Icons.Rounded.PhotoCamera)
 }
 
 @Composable
 fun PixRApp() {
-    var selected by rememberSaveable { mutableIntStateOf(0) }
+    var selected by rememberSaveable { mutableIntStateOf(Tab.LABO.ordinal) }   // le Labo est le cœur de PixR
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
@@ -76,7 +81,8 @@ fun PixRApp() {
             // Les écrans restent composés (taille 0 quand masqués) pour conserver photos et réglages.
             Box(if (selected == 0) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { AtelierScreen() }
             Box(if (selected == 1) Modifier.fillMaxSize() else Modifier.size(0.dp).clipToBounds()) { MultiBatchScreen() }
-            if (selected == 2) CameraScreen(onOpenAtelier = { selected = 0 })
+            if (selected == Tab.LABO.ordinal) LaboScreen()
+            if (selected == Tab.CAMERA.ordinal) CameraScreen(onOpenAtelier = { selected = 0 }, onOpenLabo = { selected = Tab.LABO.ordinal })
         }
     }
 }

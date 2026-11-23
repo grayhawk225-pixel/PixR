@@ -13,11 +13,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
-import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.Dispatchers
@@ -70,27 +66,29 @@ object RawDeveloper {
             val note = CameraExifFormat.note(true, job.frames.size)
             val saved = Exporter.save(context, bmp, null, job.factor, ExportFormat.JPEG98, note, job.exif)
                 ?: return CameraOutcome(false, "Enregistrement impossible", null, null)
-            val scale = 480f / maxOf(bmp.width, bmp.height)
+            val scale = 1600f / maxOf(bmp.width, bmp.height)
             val thumb = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
-            CameraOutcome(true, "Enregistré dans Pictures/PixR (${job.frames.size} trames, ${bmp.width}×${bmp.height})", thumb, saved.uri)
+            CameraOutcome(
+                true, "Enregistrée dans Pictures/PixR (${job.frames.size} images, ${bmp.width}×${bmp.height})",
+                thumb, saved.uri, bmp.width, bmp.height
+            )
         } catch (t: Throwable) {
             CameraOutcome(false, "Échec : ${t.message}", null, null)
         }
     }
 }
 
-/** File d'attente disque des rafales à développer plus tard (fichiers binaires dans filesDir/pending). */
+/** Format binaire d'une rafale RAW (trames + paramètres de rendu), stockée dans le Labo. */
 object RawJobStore {
     private const val MAGIC = 0x50495852 // "PIXR"
 
-    private fun dir(context: Context): File = File(context.filesDir, "pending").apply { mkdirs() }
+    /** Ancien dossier de la v5 (rafales en attente) : repris par le Labo au démarrage. */
+    fun legacyPending(context: Context): List<File> =
+        File(context.filesDir, "pending").listFiles { f -> f.name.endsWith(".pxj") }?.sortedBy { it.name } ?: emptyList()
 
-    fun pending(context: Context): List<File> =
-        dir(context).listFiles { f -> f.name.endsWith(".pxj") }?.sortedBy { it.name } ?: emptyList()
-
-    fun write(context: Context, job: RawJob): File {
-        val target = File(dir(context), "${System.currentTimeMillis()}.pxj")
-        val tmp = File(dir(context), target.name + ".part")
+    fun writeTo(target: File, job: RawJob): File {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, target.name + ".part")
         DataOutputStream(BufferedOutputStream(tmp.outputStream(), 1 shl 16)).use { o ->
             o.writeInt(MAGIC)
             o.writeInt(job.w); o.writeInt(job.h); o.writeInt(job.cfa); o.writeInt(job.white)
@@ -144,37 +142,6 @@ object RawJobStore {
             CameraExif(make, model, date, f, ex, iso, fl))
     }
 
-    /** Programme le développement en tâche de fond (batterie non faible), à la suite des précédents. */
-    fun schedule(context: Context) {
-        val req = OneTimeWorkRequestBuilder<PixRDevelopWorker>()
-            .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).build())
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork("pixr_develop", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
-    }
-}
-
-/** Journal court des derniers développements (persistant), affiché dans la feuille « Développements » de la caméra. */
-object DevelopLog {
-    data class Entry(val time: Long, val ok: Boolean, val message: String)
-
-    private const val PREFS = "pixr_develop_log"
-    private const val KEY = "entries"
-    private const val MAX = 12
-
-    fun add(context: Context, ok: Boolean, message: String) {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val line = "${System.currentTimeMillis()}\u001f${if (ok) 1 else 0}\u001f${message.replace('\u001e', ' ').replace('\u001f', ' ')}"
-        val all = (listOf(line) + (prefs.getString(KEY, "")?.split('\u001e')?.filter { it.isNotEmpty() } ?: emptyList())).take(MAX)
-        prefs.edit().putString(KEY, all.joinToString("\u001e")).apply()
-    }
-
-    fun recent(context: Context): List<Entry> =
-        (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "") ?: "")
-            .split('\u001e').filter { it.isNotEmpty() }
-            .mapNotNull { l ->
-                val f = l.split('\u001f')
-                if (f.size < 3) null else Entry(f[0].toLongOrNull() ?: 0L, f[1] == "1", f[2])
-            }
 }
 
 /** Notification de fin de développement (silencieuse si la permission n'a pas été accordée). */
@@ -197,8 +164,8 @@ object DevelopNotifier {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val text = if (failed == 0) {
-            if (done == 1) "1 photo développée, enregistrée dans Pictures/PixR." else "$done photos développées, enregistrées dans Pictures/PixR."
-        } else "$done développée(s), $failed en échec."
+            if (done == 1) "1 photo prête dans le Labo." else "$done photos prêtes dans le Labo."
+        } else "$done prête(s), $failed en échec (voir le Labo)."
         val n = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_more)
             .setContentTitle("PixR : développement terminé")
@@ -213,30 +180,13 @@ object DevelopNotifier {
     }
 }
 
-/** Développe les rafales en attente, une par une, en respectant les mêmes règles batterie/chauffe que le lot. */
+/**
+ * Relais en arrière-plan : quand l'application n'est plus à l'écran, WorkManager reprend la file du Labo.
+ * Le traitement lui-même est fait par [LaboProcessor] (même file, même verrou que dans l'application).
+ */
 class PixRDevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.Default) {
-        var done = 0
-        var failed = 0
-        var index = 0
-        while (true) {
-            val next = RawJobStore.pending(applicationContext).firstOrNull() ?: break
-            val b = DeviceState.battery(applicationContext)
-            val pause = BatchRules.pauseReason(b.percent, b.charging, DeviceState.thermalStatus(applicationContext))
-            if (pause != null) return@withContext Result.retry()
-            index++
-            setProgress(workDataOf("index" to index, "queued" to RawJobStore.pending(applicationContext).size))
-            val outcome = try {
-                RawDeveloper.develop(applicationContext, RawJobStore.read(next))
-            } catch (t: Throwable) {
-                CameraOutcome(false, "Échec : ${t.message}", null, null)
-            }
-            // Une rafale qui échoue (fichier corrompu, mémoire) est retirée : pas de boucle infinie.
-            next.delete()
-            DevelopLog.add(applicationContext, outcome.success, outcome.message)
-            if (outcome.success) done++ else failed++
-        }
-        DevelopNotifier.notifyDone(applicationContext, done, failed)
-        Result.success(workDataOf("done" to done, "failed" to failed))
+        val r = LaboProcessor.drain(applicationContext)
+        if (r.paused) Result.retry() else Result.success(workDataOf("done" to r.done, "failed" to r.failed))
     }
 }

@@ -4,6 +4,10 @@ Application Android de photographie et d'agrandissement **fidèle** : 100 % loca
 
 ## Fonctionnalités
 
+- **Labo (cœur de l'application)** : toutes les photos y arrivent et y sont traitées, avec progression, Avant / Après et reprise après interruption.
+  - *Améliorer* : chaque photo est analysée (bruit, blocs JPEG, photo terne, texte) puis nettoyée automatiquement. Un **garde-fou de fidélité** borne toute modification locale à 3 fois le bruit mesuré : aucun détail ne peut être créé ni effacé au-delà du bruit.
+  - *Fusionner* : 2 à 12 photos du même sujet (mode rafale de l'appareil photo du téléphone) sont alignées au sous-pixel et fusionnées (super-résolution ×2 possible).
+
 - **Atelier** : agrandissement ×2 / ×4 d'une photo existante, par tuiles avec chevauchement (mémoire maîtrisée), en trois modes :
   - *Standard* : interpolation fidèle préservant les contours ;
   - *Photo compressée* : réduction des artefacts JPEG par filtre bilatéral avant agrandissement ;

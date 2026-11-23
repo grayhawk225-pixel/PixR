@@ -62,7 +62,15 @@ class CameraInfo(
 }
 
 /** Résultat d'une capture : image enregistrée (ou message d'erreur). */
-class CameraOutcome(val success: Boolean, val message: String, val thumbnail: Bitmap?, val uri: Uri?)
+class CameraOutcome(
+    val success: Boolean,
+    val message: String,
+    val thumbnail: Bitmap?,
+    val uri: Uri?,
+    val width: Int = 0,
+    val height: Int = 0,
+    val summary: String = ""
+)
 
 class CameraBurstController(context: Context, private val info: CameraInfo) {
     private val appContext = context.applicationContext
@@ -82,7 +90,6 @@ class CameraBurstController(context: Context, private val info: CameraInfo) {
     private var zoom = 1f
     @Volatile private var ev = 0f
     @Volatile var look: RenderLook = RenderLook.NATURAL
-    @Volatile var deferred = false
     @Volatile var sharpness: Sharpness = Sharpness.NATURAL
     @Volatile private var lastPreview: TotalCaptureResult? = null
     private var pending: Pending? = null
@@ -291,7 +298,7 @@ class CameraBurstController(context: Context, private val info: CameraInfo) {
             r = reader ?: return false
         }
         val raw = info.strategy == CaptureStrategy.RAW
-        val defer = deferred && raw
+        val defer = raw   // RAW : toujours via le Labo (plus d'images, débruitage complet)
         val w = info.captureSize.width
         val h = info.captureSize.height
         val crop = ZoomMath.centerCrop(w, h, zoomStep)
@@ -499,18 +506,15 @@ class CameraBurstController(context: Context, private val info: CameraInfo) {
                     exif = exif
                 )
                 p.raw.clear()
-                if (p.deferred) {
-                    RawJobStore.write(appContext, job)
-                    RawJobStore.schedule(appContext)
-                    val queued = RawJobStore.pending(appContext).size
-                    CameraOutcome(true, "${job.frames.size} trames en file : développement en arrière-plan ($queued en attente)", null, null)
-                } else {
-                    RawDeveloper.develop(appContext, job)
-                }
+                // La photo entre aussitôt dans le Labo (aperçu instantané) ; la fusion se fait là-bas.
+                val preview = LaboPreview.render(job)
+                LaboStore.create(appContext, job, preview)
+                LaboProcessor.kick(appContext)
+                CameraOutcome(true, "Ajoutée au Labo (${job.frames.size} images) : traitement en cours", preview, null)
             } else {
                 val rw = p.region[2] - p.region[0]
                 val rh = p.region[3] - p.region[1]
-                val pixels = NativeEngine.fuse(p.yuv.toTypedArray(), rw, rh, 50) ?: error("Fusion YUV refusée par le moteur")
+                val pixels = NativeEngine.fuseBurst(p.yuv.toTypedArray(), rw, rh, 2, floatArrayOf(0f, BurstPlan.sharpen(2), -1f)) ?: error("Fusion YUV refusée par le moteur")
                 p.yuv.clear()
                 var bmp = Bitmap.createBitmap(pixels, rw * 2, rh * 2, Bitmap.Config.ARGB_8888)
                 if (rot != 0) {
