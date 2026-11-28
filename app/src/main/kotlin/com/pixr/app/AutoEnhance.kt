@@ -18,6 +18,24 @@ data class ImageAnalysis(
     }
 }
 
+/** Intensité de l'amélioration : plus elle est forte, plus le garde-fou de fidélité autorise de changement visible. */
+enum class EnhanceLevel(
+    val label: String,
+    val guardK: Float,        // multiple du bruit mesuré autorisé
+    val guardFloor: Float,    // changement local minimal toujours autorisé (niveaux 0..255)
+    val sharpenMul: Float,
+    val toneMul: Float,       // ombres, hautes lumières, clarté, contraste, saturation
+    val whiteBalance: Float
+) {
+    LIGHT("Léger", 3f, 2f, 1.0f, 0.0f, 0.0f),
+    NORMAL("Normal", 5f, 5f, 1.8f, 1.0f, 0.6f),
+    STRONG("Fort", 8f, 8f, 2.6f, 1.6f, 1.0f);
+
+    companion object {
+        fun of(name: String?): EnhanceLevel = entries.firstOrNull { it.name == name } ?: NORMAL
+    }
+}
+
 /** Réglages automatiques d'amélioration, déduits de l'analyse. Logique pure (testée). */
 data class EnhancePlan(
     val labels: List<String>,
@@ -28,16 +46,24 @@ data class EnhancePlan(
     val contrast: Float,
     val saturation: Float,
     val sharpen: Float,
-    val guardK: Float
+    val guardK: Float,
+    val guardFloor: Float = 2f,
+    val shadows: Float = 0f,
+    val highlights: Float = 0f,
+    val clarity: Float = 0f,
+    val whiteBalance: Float = 0f
 ) {
-    /** Paramètres du moteur natif autoEnhance. */
-    fun params(noise: Float): FloatArray = floatArrayOf(noise, deblock, denoise, black, white, contrast, saturation, sharpen, guardK)
+    /** Paramètres du moteur natif autoEnhance (ordre : voir pixr_engine.cpp). */
+    fun params(noise: Float): FloatArray = floatArrayOf(
+        noise, deblock, denoise, black, white, contrast, saturation, sharpen, guardK,
+        guardFloor, shadows, highlights, clarity, whiteBalance
+    )
 
     val summary: String get() = labels.joinToString(" • ")
 }
 
 object AutoEnhance {
-    /** Garde-fou : aucune modification locale au-delà de 3 fois le bruit mesuré (± 2 niveaux minimum). */
+    /** Garde-fou de référence (niveau Léger) : aucune modification locale au-delà de 3 fois le bruit mesuré. */
     const val GUARD_K = 3f
 
     fun isCompressed(a: ImageAnalysis) = a.blockiness > 1.12f
@@ -45,7 +71,7 @@ object AutoEnhance {
     fun isDull(a: ImageAnalysis) = (a.white - a.black) < 190f || a.black > 14f || a.white < 238f
     fun isText(a: ImageAnalysis) = a.saturation < 0.12f && a.brightShare > 0.45f && a.darkShare in 0.02f..0.40f
 
-    fun plan(a: ImageAnalysis): EnhancePlan {
+    fun plan(a: ImageAnalysis, level: EnhanceLevel = EnhanceLevel.NORMAL): EnhancePlan {
         val labels = ArrayList<String>()
         val text = isText(a)
         val deblock = if (isCompressed(a)) ((a.blockiness - 1.08f) * 4f).coerceIn(0.2f, 1f) else 0f
@@ -63,27 +89,53 @@ object AutoEnhance {
                 white = (black + minRange).coerceAtMost(255f)
             }
         }
-        val contrast = when {
+        val tm = level.toneMul
+        val contrast = (when {
             text -> 0.25f
             isDull(a) -> 0.15f
             else -> 0.05f
-        }
+        } + 0.07f * tm).coerceAtMost(0.4f)
         val saturation = when {
             text -> 1f
-            a.saturation < 0.25f && isDull(a) -> 1.08f
-            else -> 1.02f
+            a.saturation < 0.25f && isDull(a) -> 1.08f + 0.04f * tm
+            else -> 1.02f + 0.04f * tm
         }
-        val sharpen = when {
+        val baseSharpen = when {
             text -> 0.6f
             isNoisy(a) -> 0.25f
             else -> 0.35f
         }
+        val sharpen = (baseSharpen * level.sharpenMul).coerceAtMost(1.6f)
+        val shadows = if (text) 0f else (0.35f * tm).coerceAtMost(1f)
+        val highlights = if (text) 0f else (0.30f * tm).coerceAtMost(1f)
+        val clarity = ((if (text) 0.15f else 0.30f) * tm).coerceAtMost(1f)
+        val wb = if (text) 0f else level.whiteBalance
         if (text) labels += "Texte / document"
         if (deblock > 0f) labels += "Photo compressée"
         if (isNoisy(a)) labels += "Bruit"
         if (isDull(a) && !text) labels += "Terne"
-        if (labels.isEmpty()) labels += "Déjà bonne : retouches légères"
-        return EnhancePlan(labels, deblock, denoise, black, white, contrast, saturation, sharpen, GUARD_K)
+        if (labels.isEmpty()) labels += if (level == EnhanceLevel.LIGHT) "Déjà bonne : retouches légères" else "Photo saine : tonalité, clarté et netteté"
+        else if (tm > 0f && !text) labels += "Tonalité locale"
+        return EnhancePlan(labels, deblock, denoise, black, white, contrast, saturation, sharpen, level.guardK,
+            level.guardFloor, shadows, highlights, clarity, wb)
+    }
+}
+
+/** Mesure de ce que l'amélioration a réellement changé (voir NativeEngine.lastDiff). Logique pure (testée). */
+data class EnhanceReport(val meanDiff: Float, val changedShare: Float, val maxDiff: Float) {
+    /** Vrai si la photo est visuellement identique à l'original (moins d'un niveau d'écart moyen, très peu de pixels changés). */
+    val barelyChanged: Boolean get() = meanDiff < 1.0f && changedShare < 0.05f
+
+    val text: String
+        get() {
+            val pct = (changedShare * 100f).let { if (it < 1f && it > 0f) "<1" else "%.0f".format(it) }
+            val base = "$pct % des pixels modifiés, écart moyen " + "%.1f".format(meanDiff) + "/255"
+            return if (barelyChanged) "Photo déjà très bonne : presque rien à corriger ($base). Essaie le niveau Fort." else base
+        }
+
+    companion object {
+        fun of(a: FloatArray?): EnhanceReport? =
+            if (a == null || a.size < 3 || a.any { !it.isFinite() }) null else EnhanceReport(a[0], a[1], a[2])
     }
 }
 

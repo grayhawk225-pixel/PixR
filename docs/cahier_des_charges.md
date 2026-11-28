@@ -8,28 +8,19 @@
 
 1. **Zéro cloud, zéro envoi de données :** tous les calculs s'exécutent localement sur le téléphone (GPU / NPU). L'application fonctionne en mode avion.
 2. **Zéro invention (fidélité stricte) :** aucune IA générative (pas de reconstruction imaginaire de visages ou de textures). Uniquement :
-   - **Fusion multi-trames RAW** (récupération de vrais détails physiques via les micro-mouvements).
+   - **Fusion multi-photos** (récupération de vrais détails physiques via les micro-mouvements entre photos d'une même scène).
    - **Super-résolution analytique / non générative** (modèles légers optimisés pour la fidélité mathématique pixel par pixel — *PSNR*, mesure d'écart exact avec l'image d'origine).
-3. **Simplicité d'usage :** interface épurée à deux entrées claires (**Prendre une photo** / **Améliorer une photo**), sans jargon pro obligatoire.
+3. **Simplicité d'usage :** interface épurée centrée sur l'amélioration des photos existantes (**Labo**, **Atelier**, **Multi & Lot**), sans jargon pro obligatoire.
 
 ---
 
 ## 2. Périmètre fonctionnel
 
-### Niveau 1 — Pendant la prise de vue (4 fonctionnalités)
-
-| ID | Fonctionnalité | Description fonctionnelle | Critère d'acceptation |
-| :--- | :--- | :--- | :--- |
-| **C1** | **Rafale RAW haute fidélité** | Un appui sur le déclencheur capture automatiquement 5 à 15 images brutes (*RAW/DNG*), les aligne au sous-pixel près et les fusionne avant création des couleurs (*démosaïçage*) pour produire directement une photo finale plus définie et moins bruitée. | Le fichier produit est directement l'image finale améliorée (sans conserver de doublon brut). |
-| **C2** | **Zoom propre (×2, ×3, ×4)** | En zoomant dans le viseur, la rafale RAW reconstruit des détails réels sur la zone cadrée au lieu d'un agrandissement numérique flou. | Netteté visiblement supérieure à un zoom numérique classique sur la même cible. |
-| **C3** | **Indicateur de stabilité en direct** | Repère visuel discret dans le viseur alimenté par les capteurs de mouvement du téléphone (*gyroscope*) indiquant si la tenue est assez stable pour la fusion. | L'indicateur passe au vert/stable ou orange/instable en temps réel (< 100 ms). |
-| **C4** | **Mode « Texte / Scène lointaine »** | Raccourci rapide dans le viseur qui privilégie une vitesse rapide et un alignement haute précision pour lire un panneau, un tableau ou un document éloigné. | Texte lointain lisible sans altération de chiffres ou de lettres. |
-
-> *Décision produit :* pas d'option de double sauvegarde (brut + amélioré) dans cette version ; l'app enregistre uniquement la photo finale améliorée.
+> *Décision produit (28 nov. 2026) :* PixR ne prend plus de photos. Le module appareil photo (rafale RAW, zoom, indicateur de stabilité) a été retiré : l'application est orientée uniquement amélioration de photos existantes.
 
 ---
 
-### Niveau 2 — Après la prise : Photos existantes (Socle + 7 fonctionnalités)
+### Photos existantes (Socle + 7 fonctionnalités)
 
 #### Socle obligatoire
 - **Import galerie :** JPEG, PNG, HEIC, DNG/RAW.
@@ -55,11 +46,7 @@
 
 ```mermaid
 flowchart LR
-    A["Ouverture de l'app"] --> B["Mode Caméra (Par défaut)"]
-    A --> C["Galerie / Importer"]
-    B --> B1["Visée + Indicateur stabilité + Zoom ×1/×2/×3/×4"]
-    B1 --> B2["Déclenchement rafale RAW (5-15 trames)"]
-    B2 --> B3["Fusion locale + Export album + EXIF"]
+    A["Ouverture de l'app"] --> C["Galerie / Importer"]
     C --> C1{"1 photo ou Série (3-6) ?"}
     C1 -->|"1 photo"| C2["Atelier : Mode (Standard / Compressée / Texte) + Recadrage HD + ×2/×4 + Grain"]
     C1 -->|"3-6 photos similaires"| C3["Fusion multi-photos galerie"]
@@ -140,8 +127,6 @@ flowchart LR
 | Couche | Technologie recommandée | Rôle |
 | :--- | :--- | :--- |
 | **Interface (UI)** | **Kotlin + Jetpack Compose** (Material 3) | Écrans fluides, comparateur tactile Avant/Après, recadrage. |
-| **Caméra & Capteurs** | **Android Camera2 API** + `SensorManager` | Capture rafale `RAW_SENSOR` (DNG), contrôle exposition/vitesse, lecture gyroscope. |
-| **Calcul haute performance** | **C++ (Android NDK) + Vulkan Compute Shaders** | Alignement sous-pixellaire, fusion multi-trames, démosaïçage et traitement par tuiles (*tiling* avec chevauchement). |
 | **IA locale non générative** | **LiteRT (ex-TFLite)** avec délégués **GPU (Vulkan) / NPU** | Exécution locale en `FP16` de modèles légers orientés *PSNR* (ex. architecture type WDSR/EDSR compacte) + anti-artefacts JPEG. |
 | **Tâches en arrière-plan** | **WorkManager** + suivi thermique (`PowerManager`) | Exécution des lots hors-ligne sans faire chauffer ou planter le téléphone. |
 | **Métadonnées** | **AndroidX ExifInterface** | Recopie exacte des données EXIF + écriture propre du tag de traitement. |
@@ -150,11 +135,9 @@ flowchart LR
 
 ## 6. Contraintes matérielles & Risques à anticiper
 
-1. **Accès RAW variable sur Android :** certains téléphones d'entrée de gamme n'exposent pas le flux `RAW_SENSOR` via Camera2.
-   - *Parade :* vérification automatique au premier lancement. Si le RAW est bloqué sur l'appareil, l'app l'indique clairement et bascule la capture sur une rafale YUV/JPEG haute qualité (moins efficace que le RAW, mais fonctionnelle), tandis que le module **Photos existantes** reste 100 % opérationnel.
-2. **Mémoire vive (RAM) sur gros capteurs :** passer une photo de 50 MP en ×4 donnerait 800 MP (impossible sur téléphone).
+1. **Mémoire vive (RAM) sur gros capteurs :** passer une photo de 50 MP en ×4 donnerait 800 MP (impossible sur téléphone).
    - *Parade :* traitement systématique par **tuiles en `FP16`**, et limite raisonnable affichée à l'écran (ex. plafond à ~64–100 MP en sortie, avec suggestion automatique d'utiliser le **Recadrage HD** sur les très grandes photos).
-3. **Chauffe & autonomie :** plusieurs agrandissements ×4 d'affilée sollicitent fortement le processeur graphique.
+2. **Chauffe & autonomie :** plusieurs agrandissements ×4 d'affilée sollicitent fortement le processeur graphique.
    - *Parade :* gestion de file d'attente qui espace ou met en pause le lot si l'API thermique Android signale une chauffe modérée/sévère.
 
 ---
@@ -163,5 +146,5 @@ flowchart LR
 
 1. **Étape 1 — Prototype moteur image (Atelier photo existante) :** import galerie, découpage en tuiles, modèle non génératif ×2/×4 + mode Compressée + EXIF + comparateur Avant/Après.
 2. **Étape 2 — Ajouts galerie avancés :** Recadrage HD, curseur Grain d'origine, mode Texte & Documents, traitement par lot.
-3. **Étape 3 — Module Caméra & Fusion :** viseur Camera2, indicateur gyroscope, rafale RAW + fusion sous-pixellaire (puis réutilisation de ce même moteur pour la fusion multi-photos de la galerie).
+3. **Étape 3 — Fusion & Labo :** fusion multi-photos de la galerie (alignement sous-pixellaire), amélioration automatique avec garde-fou de fidélité.
 4. **Étape 4 — Tests terrain multi-téléphones :** mesure des temps de calcul, température et fidélité visuelle sur au moins 2–3 gammes d'appareils Android.

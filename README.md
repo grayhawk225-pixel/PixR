@@ -1,11 +1,13 @@
 # PixR
 
-Application Android de photographie et d'agrandissement **fidèle** : 100 % local, hors-ligne, **0 % génératif**. PixR n'invente aucun détail : chaque pixel de sortie provient d'échantillons réels de l'image ou de la rafale.
+Application Android d'amélioration et d'agrandissement de photos **fidèle** : 100 % local, hors-ligne. Le moteur classique est **0 % génératif** : chaque pixel de sortie provient d'échantillons réels de l'image ou de la rafale.
+
+Un mode optionnel, **Amélioration par IA (SwinIR ×4)**, disponible dans l'Atelier, agrandit par réseau de neurones, toujours sur l'appareil. Ce mode estime des pixels qui ne viennent pas de la prise de vue : il est présenté à part, jamais activé par défaut, et son résultat est rejeté si l'image s'écarte de la source de plus de 1 %. Le modèle (`app/src/main/assets/swinir_x4_t128_int8.onnx`, non versionné) doit être ajouté avant la compilation ; ses poids sont entraînés sur DIV2K (usage académique) : **vérifier la licence avant toute diffusion commerciale**.
 
 ## Fonctionnalités
 
 - **Labo (cœur de l'application)** : toutes les photos y arrivent et y sont traitées, avec progression, Avant / Après et reprise après interruption.
-  - *Améliorer* : chaque photo est analysée (bruit, blocs JPEG, photo terne, texte) puis nettoyée automatiquement. Un **garde-fou de fidélité** borne toute modification locale à 3 fois le bruit mesuré : aucun détail ne peut être créé ni effacé au-delà du bruit.
+  - *Améliorer* : chaque photo est analysée (bruit, blocs JPEG, photo terne, texte) puis traitée automatiquement : réduction du bruit et des blocs, netteté, éclaircissement des ombres, tassement des hautes lumières, clarté (contraste local) et balance des blancs. Trois **intensités** : Léger, Normal (par défaut), Fort. Le Labo indique la part de pixels réellement modifiés, et signale une photo déjà très bonne. Un **garde-fou de fidélité** borne toute modification locale à 3 fois le bruit mesuré : aucun détail ne peut être créé ni effacé au-delà du bruit.
   - *Fusionner* : 2 à 12 photos du même sujet (mode rafale de l'appareil photo du téléphone) sont alignées au sous-pixel et fusionnées (super-résolution ×2 possible).
 
 - **Atelier** : agrandissement ×2 / ×4 d'une photo existante, par tuiles avec chevauchement (mémoire maîtrisée), en trois modes :
@@ -16,15 +18,13 @@ Application Android de photographie et d'agrandissement **fidèle** : 100 % loca
 - **Multi & Lot** :
   - fusion de 3 à 6 photos similaires (« rafale a posteriori ») : alignement par blocs, rejet des zones en mouvement, fusion ×2 ;
   - traitement par lot de 2 à 20 photos en tâche de fond (WorkManager), avec pause si batterie < 15 % ou chauffe sévère.
-- **Caméra** : rafale de 6 à 8 trames via Camera2, en `RAW_SENSOR` quand l'appareil le permet (repli `YUV_420_888` sinon), indicateur de stabilité par gyroscope, zoom 1x à 4x, mode « Texte / Loin ». Enregistrement unique dans `Pictures/PixR` avec EXIF complets.
 
 ## Architecture
 
-- **Kotlin + Jetpack Compose (Material 3)** : interface, Camera2, WorkManager, export MediaStore / ExifInterface.
-- **C++ (NDK, JNI)** : moteur `pixr_engine` (agrandissement, filtre bilatéral, fusion multi-photos, fusion RAW Bayer avec normalisation du niveau de noir, alignement, démosaïçage, matrice couleur et gamma sRGB).
-- Logique pure (dimensions, tuiles, règles de stabilité, choix RAW/YUV, zoom, Bayer) isolée et couverte par des tests unitaires.
+- **Kotlin + Jetpack Compose (Material 3)** : interface, WorkManager, export MediaStore / ExifInterface.
+- **C++ (NDK, JNI)** : moteur `pixr_engine` (agrandissement, filtre bilatéral, fusion multi-photos avec alignement sous-pixel, amélioration automatique avec garde-fou de fidélité).
+- Logique pure (dimensions, tuiles, plan d'amélioration, règles de lot et de fusion) isolée et couverte par des tests unitaires.
 
-Le profil Camera2 de référence (Tecno Camon 40 Pro : niveau matériel `FULL`, capacités `RAW` et `BURST_CAPTURE`, `RAW_SENSOR` 4096×3072) est documenté dans `docs/`.
 
 ## Compilation
 

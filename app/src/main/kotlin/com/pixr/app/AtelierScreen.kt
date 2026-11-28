@@ -33,6 +33,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -51,6 +52,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.pixr.app.ai.AiTiling
+import com.pixr.app.ai.SwinIrEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,6 +76,8 @@ fun AtelierScreen() {
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf(UiStatus("Importe une photo pour commencer.")) }
     var showSettings by remember { mutableStateOf(false) }
+    var aiMode by remember { mutableStateOf(false) }
+    var aiProgress by remember { mutableStateOf("") }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { picked ->
         if (picked != null) scope.launch {
@@ -92,6 +97,12 @@ fun AtelierScreen() {
     val src = source
     val cropTile = src?.let { CropMath.centerCrop(it.width, it.height, crop.ratio, zoom) }
 
+    fun classicUpscale(px: IntArray, w: Int, h: Int): IntArray {
+        check(NativeEngine.available) { "Moteur natif indisponible" }
+        return NativeEngine.upscale(px, w, h, factor, mode.nativeId, grain.toInt(), 256)
+            ?: error("Échec du traitement natif")
+    }
+
     fun enhance() {
         val s = src ?: return
         val t = cropTile ?: return
@@ -100,20 +111,37 @@ fun AtelierScreen() {
             status = UiStatus("Traitement en cours…")
             val result = withContext(Dispatchers.Default) {
                 runCatching {
-                    check(NativeEngine.available) { "Moteur natif indisponible" }
-                    val maxIn = OutputEstimator.MAX_OUTPUT_PIXELS / (factor * factor)
-                    check(t.w.toLong() * t.h <= maxIn) { "Zone trop grande pour ×$factor : réduis le recadrage ou choisis ×2" }
+                    
+                    
                     val cropped = Bitmap.createBitmap(s, t.x, t.y, t.w, t.h)
                     val px = IntArray(t.w * t.h)
                     cropped.getPixels(px, 0, t.w, 0, 0, t.w, t.h)
-                    val out = NativeEngine.upscale(px, t.w, t.h, factor, mode.nativeId, grain.toInt(), 256)
-                        ?: error("Échec du traitement natif")
-                    cropped to Bitmap.createBitmap(out, t.w * factor, t.h * factor, Bitmap.Config.ARGB_8888)
+                    var note = ""
+                    val out: IntArray = if (aiMode && factor == AiTiling.FACTOR) {
+                        val ai = SwinIrEngine.upscale(context, px, t.w, t.h) { done, total ->
+                            aiProgress = "IA : tuile $done / $total"
+                        }
+                        if (ai != null && ai.accepted) {
+                            note = "IA fidèle, écart %.2f %%".format(ai.coherence * 100)
+                            ai.pixels
+                        } else {
+                            val ecart = ai?.let { "écart %.2f %%".format(it.coherence * 100) }
+                                ?: if (t.w.toLong() * t.h > AiTiling.MAX_INPUT_PIXELS) "zone trop grande, recadre sous 2 Mpx" else "modèle absent"
+                            note = "IA écartée ($ecart) : agrandissement classique"
+                            classicUpscale(px, t.w, t.h)
+                        }
+                    } else {
+                        classicUpscale(px, t.w, t.h)
+                    }
+                    Triple(cropped, Bitmap.createBitmap(out, t.w * factor, t.h * factor, Bitmap.Config.ARGB_8888), note)
                 }
             }
+            aiProgress = ""
             busy = false
-            result.onSuccess { (b, a) -> before = b; after = a; status = UiStatus("Terminé : ${a.width}×${a.height} px.", StatusKind.SUCCESS) }
-                .onFailure { status = UiStatus("Erreur : ${it.message}", StatusKind.ERROR) }
+            result.onSuccess { (b, a, note) ->
+                before = b; after = a
+                status = UiStatus("Terminé : ${a.width}×${a.height} px. $note".trim(), StatusKind.SUCCESS)
+            }.onFailure { status = UiStatus("Erreur : ${it.message}", StatusKind.ERROR) }
         }
     }
 
@@ -138,7 +166,11 @@ fun AtelierScreen() {
             title = {
                 Column {
                     Text("Atelier", style = MaterialTheme.typography.titleLarge)
-                    Text("Local • 0 % génératif", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        if (aiMode) "Local • IA fidèle" else "Local • 0 % génératif",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             },
             actions = {
@@ -192,6 +224,9 @@ fun AtelierScreen() {
                         }
                     }
                 }
+                if (aiProgress.isNotEmpty()) {
+                    Text(aiProgress, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 StatusLine(status)
             }
         }
@@ -207,6 +242,22 @@ fun AtelierScreen() {
                 Text("Réglages", style = MaterialTheme.typography.titleLarge)
                 SectionLabel("Mode")
                 ChoiceRow(ProcessingMode.entries, mode, { it.shortLabel() }, { mode = it })
+                SectionLabel("Amélioration par IA")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Agrandissement ×4 (SwinIR)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Local, hors ligne. Photos de 2 MP maximum. Plus lent que le moteur classique ; " +
+                                "le résultat est rejeté si l'écart dépasse 1 %.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = aiMode, onCheckedChange = { on ->
+                        aiMode = on
+                        if (on) factor = AiTiling.FACTOR
+                    })
+                }
                 SectionLabel("Recadrage HD")
                 ChoiceRow(CropPreset.entries, crop, { it.label }, { crop = it }, checkIcon = false)
                 Text("Zoom du recadrage : ${"%.1f".format(zoom)}×", style = MaterialTheme.typography.bodyMedium.tnum())

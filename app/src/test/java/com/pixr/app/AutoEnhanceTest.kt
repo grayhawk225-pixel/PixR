@@ -13,7 +13,7 @@ class AutoEnhanceTest {
 
     @Test
     fun goodPhotoGetsOnlyLightTouches() {
-        val p = AutoEnhance.plan(a())
+        val p = AutoEnhance.plan(a(), EnhanceLevel.LIGHT)
         assertEquals(listOf("Déjà bonne : retouches légères"), p.labels)
         assertEquals(0f, p.deblock, 0f)
         assertEquals(0f, p.denoise, 0f)
@@ -33,7 +33,44 @@ class AutoEnhanceTest {
         // Amplitude 28..202 trop faible : l'étirement est plafonné à ×1,35, centré sur le milieu.
         assertEquals(115f - 255f / 1.35f / 2f, p.black, 1e-3f)
         assertEquals(115f + 255f / 1.35f / 2f, p.white, 1e-3f)
-        assertEquals(1.08f, p.saturation, 1e-6f)
+        assertEquals(1.08f + 0.04f, p.saturation, 1e-6f)
+    }
+
+    @Test
+    fun strongerLevelsAllowMoreVisibleChange() {
+        val good = a()
+        val light = AutoEnhance.plan(good, EnhanceLevel.LIGHT)
+        val normal = AutoEnhance.plan(good, EnhanceLevel.NORMAL)
+        val strong = AutoEnhance.plan(good, EnhanceLevel.STRONG)
+        assertTrue(light.guardK < normal.guardK && normal.guardK < strong.guardK)
+        assertTrue(light.guardFloor < normal.guardFloor && normal.guardFloor < strong.guardFloor)
+        assertTrue(light.sharpen < normal.sharpen && normal.sharpen < strong.sharpen)
+        assertEquals(0f, light.clarity, 0f)
+        assertTrue(normal.clarity > 0f && strong.clarity > normal.clarity)
+        assertTrue(strong.shadows > normal.shadows && normal.shadows > light.shadows)
+        assertTrue(strong.whiteBalance > normal.whiteBalance)
+        assertEquals(EnhanceLevel.NORMAL, EnhanceLevel.of(null))
+        assertEquals(EnhanceLevel.STRONG, EnhanceLevel.of("STRONG"))
+    }
+
+    @Test
+    fun textDocumentIsNeverRecolouredOrLifted() {
+        val p = AutoEnhance.plan(a(sat = 0.05f, bright = 0.7f, dark = 0.15f), EnhanceLevel.STRONG)
+        assertEquals(0f, p.shadows, 0f)
+        assertEquals(0f, p.highlights, 0f)
+        assertEquals(0f, p.whiteBalance, 0f)
+    }
+
+    @Test
+    fun reportTellsWhenNothingChanged() {
+        val same = EnhanceReport.of(floatArrayOf(0.3f, 0.01f, 4f))!!
+        assertTrue(same.barelyChanged)
+        assertTrue(same.text.startsWith("Photo déjà très bonne"))
+        val changed = EnhanceReport.of(floatArrayOf(3.4f, 0.62f, 30f))!!
+        assertTrue(!changed.barelyChanged)
+        assertTrue(changed.text.startsWith("62 % des pixels modifiés"))
+        assertNull(EnhanceReport.of(floatArrayOf(Float.NaN, 0f, 0f)))
+        assertNull(EnhanceReport.of(null))
     }
 
     @Test
@@ -47,7 +84,7 @@ class AutoEnhanceTest {
     fun textDocumentGetsCrispSettings() {
         val p = AutoEnhance.plan(a(sat = 0.05f, bright = 0.7f, dark = 0.15f))
         assertEquals("Texte / document", p.labels.first())
-        assertEquals(0.6f, p.sharpen, 0f)
+        assertEquals(0.6f * EnhanceLevel.NORMAL.sharpenMul, p.sharpen, 1e-6f)
         assertEquals(1f, p.saturation, 0f)
     }
 
@@ -55,9 +92,14 @@ class AutoEnhanceTest {
     fun paramsOrderMatchesNativeEngine() {
         val p = AutoEnhance.plan(a(noise = 3f))
         val arr = p.params(3f)
-        assertEquals(9, arr.size)
+        assertEquals(14, arr.size)
         assertEquals(3f, arr[0], 0f)
         assertEquals(p.guardK, arr[8], 0f)
+        assertEquals(p.guardFloor, arr[9], 0f)
+        assertEquals(p.shadows, arr[10], 0f)
+        assertEquals(p.highlights, arr[11], 0f)
+        assertEquals(p.clarity, arr[12], 0f)
+        assertEquals(p.whiteBalance, arr[13], 0f)
     }
 
     @Test
@@ -83,11 +125,11 @@ class AutoEnhanceTest {
 
     @Test
     fun laboMetaKeepsKindAndStaysCompatible() {
-        val i = LaboItem("p1", 1L, LaboStatus.PENDING, 5, kind = LaboKind.BURST, factor = 2, summary = "Fusion de 5 photos")
+        val i = LaboItem("p1", 1L, LaboStatus.PENDING, 5, kind = LaboKind.BURST, factor = 2, summary = "Fusion de 5 photos", level = EnhanceLevel.STRONG)
         assertEquals(i, LaboMeta.decode(LaboMeta.encode(i)))
-        // Fiche d'une ancienne version (sans kind/factor) : rafale RAW ×1.
+        // Fiche d'une ancienne version (sans kind/factor) : photo seule ×1.
         val old = LaboMeta.decode("id=p2\nstatus=DONE\nframes=9\n")!!
-        assertEquals(LaboKind.RAW, old.kind)
+        assertEquals(LaboKind.SINGLE, old.kind)
         assertEquals(1, old.factor)
         assertEquals(2, LaboMeta.decode("id=p3\nfactor=7\n")!!.factor)
     }

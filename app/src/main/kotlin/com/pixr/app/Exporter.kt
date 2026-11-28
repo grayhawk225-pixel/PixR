@@ -40,8 +40,7 @@ object Exporter {
         sourceUri: Uri?,
         factor: Int,
         format: ExportFormat = ExportFormat.JPEG98,
-        note: String = ExifPolicy.processingNote(factor),
-        cameraExif: CameraExif? = null
+        note: String = ExifPolicy.processingNote(factor)
     ): ExportResult? {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
@@ -60,7 +59,7 @@ object Exporter {
                 resolver.delete(uri, null, null)
                 return null
             }
-            val exifWritten = runCatching { writeExif(context, uri, sourceUri, bitmap, note, cameraExif) }.isSuccess
+            val exifWritten = runCatching { writeExif(context, uri, sourceUri, bitmap, note) }.isSuccess
             if (Build.VERSION.SDK_INT >= 29) {
                 val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                 resolver.update(uri, done, null, null)
@@ -73,24 +72,13 @@ object Exporter {
         }
     }
 
-    private fun writeExif(context: Context, dest: Uri, source: Uri?, bitmap: Bitmap, note: String, cam: CameraExif?) {
+    private fun writeExif(context: Context, dest: Uri, source: Uri?, bitmap: Bitmap, note: String) {
         val resolver = context.contentResolver
         val srcExif = source?.let { s -> runCatching { resolver.openInputStream(s)?.use { ExifInterface(it) } }.getOrNull() }
         resolver.openFileDescriptor(dest, "rw")?.use { pfd ->
             val exif = ExifInterface(pfd.fileDescriptor)
             if (srcExif != null) {
                 for (tag in copiedTags) srcExif.getAttribute(tag)?.let { exif.setAttribute(tag, it) }
-            }
-            if (cam != null) {
-                exif.setAttribute(ExifInterface.TAG_MAKE, cam.make)
-                exif.setAttribute(ExifInterface.TAG_MODEL, cam.model)
-                exif.setAttribute(ExifInterface.TAG_DATETIME, cam.dateTime)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, cam.dateTime)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, cam.dateTime)
-                cam.fNumber?.let { exif.setAttribute(ExifInterface.TAG_F_NUMBER, CameraExifFormat.decimal(it.toDouble(), 2)) }
-                cam.exposureTimeSec?.let { exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, CameraExifFormat.exposure(it)) }
-                cam.iso?.let { exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString()) }
-                cam.focalLengthMm?.let { exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, CameraExifFormat.decimal(it.toDouble(), 2)) }
             }
             exif.setAttribute(ExifInterface.TAG_SOFTWARE, "PixR")
             exif.setAttribute(ExifInterface.TAG_USER_COMMENT, note)

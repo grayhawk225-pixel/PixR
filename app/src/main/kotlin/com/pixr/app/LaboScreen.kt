@@ -81,12 +81,14 @@ fun LaboScreen() {
     val progress by LaboProcessor.progress.collectAsState()
     var openId by rememberSaveable { mutableStateOf<String?>(null) }
     var factor by rememberSaveable { mutableIntStateOf(1) }
+    var levelName by rememberSaveable { mutableStateOf(EnhanceLevel.NORMAL.name) }
+    val level = EnhanceLevel.of(levelName)
     var notice by remember { mutableStateOf<UiStatus?>(null) }
     LaunchedEffect(Unit) { LaboProcessor.kick(context) }
     val singlePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         if (uris.isNotEmpty()) {
             notice = UiStatus("Ajout de ${uris.size} photo(s)…")
-            LaboProcessor.addFromGallery(context, uris, LaboKind.SINGLE, factor) { n -> notice = UiStatus("$n photo(s) ajoutée(s) au Labo", StatusKind.SUCCESS) }
+            LaboProcessor.addFromGallery(context, uris, LaboKind.SINGLE, factor, level) { n -> notice = UiStatus("$n photo(s) ajoutée(s) au Labo", StatusKind.SUCCESS) }
         }
     }
     val burstPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(BurstPlan.MAX_FRAMES)) { uris ->
@@ -95,7 +97,7 @@ fun LaboScreen() {
             uris.size < BurstPlan.MIN_FRAMES -> notice = UiStatus("Choisis au moins ${BurstPlan.MIN_FRAMES} photos du même sujet pour une fusion.", StatusKind.ERROR)
             else -> {
                 notice = UiStatus("Ajout de la rafale (${uris.size} photos)…")
-                LaboProcessor.addFromGallery(context, uris, LaboKind.BURST, factor) { n ->
+                LaboProcessor.addFromGallery(context, uris, LaboKind.BURST, factor, level) { n ->
                     notice = if (n > 0) UiStatus("Rafale ajoutée au Labo", StatusKind.SUCCESS) else UiStatus("Impossible de lire ces photos", StatusKind.ERROR)
                 }
             }
@@ -108,6 +110,8 @@ fun LaboScreen() {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             ChoiceRow(listOf(1, 2), factor, { if (it == 1) "Taille d'origine" else "Agrandir ×2" }, { factor = it })
+            Text("Intensité de l'amélioration", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ChoiceRow(EnhanceLevel.entries.toList(), level, { it.label }, { levelName = it.name })
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = { singlePicker.launch(pick) }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                     Icon(Icons.Rounded.AutoFixHigh, null, Modifier.size(18.dp))
@@ -273,8 +277,7 @@ private fun LaboDetail(item: LaboItem, progress: Pair<String, Float>?, onBack: (
             }
             if (item.status == LaboStatus.DONE && preview != null) {
                 Text(
-                    if (item.kind == LaboKind.RAW) "Glisse le curseur : à gauche la prise brute (une seule image), à droite le résultat du Labo."
-                    else "Glisse le curseur : à gauche la photo d'origine, à droite le résultat du Labo.",
+                    "Glisse le curseur : à gauche la photo d'origine, à droite le résultat du Labo.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

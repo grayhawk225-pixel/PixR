@@ -10,3 +10,4 @@ local.properties
 .DS_Store
 *.log
 .kotlin/
+app/src/main/assets/*.onnx

@@ -19,8 +19,14 @@ static const char* benchEnv(const char* name) { return std::getenv(name); }
 static const char* benchEnv(const char*) { return nullptr; }
 #endif
 
-// Progression de la fusion RAW en cours (une seule fusion à la fois côté application), lue par rawProgress().
+// Progression du traitement natif en cours (un seul à la fois côté application), lue par progress().
 static std::atomic<int> gAlignDone{0}, gAlignTotal{0}, gTileDone{0}, gTileTotal{0};
+
+// Écart entre la photo d'origine et le résultat de la dernière amélioration (voir lastDiff()).
+#include <mutex>
+static std::mutex gDiffMutex;
+static double gDiffSum = 0.0, gDiffChanged = 0.0, gDiffCount = 0.0;
+static float gDiffMax = 0.0f;
 
 namespace {
 
@@ -168,11 +174,6 @@ std::vector<int32_t> bilateralDeblock(const int32_t* src, int w, int h) {
 // avec sous-pixel parabolique), rejet des zones en mouvement, fusion pondérée sur grille x2.
 // ---------------------------------------------------------------------------------------------
 
-inline float lumaOf(uint32_t c) {
-    return 0.299f * static_cast<float>((c >> 16) & 0xFF) + 0.587f * static_cast<float>((c >> 8) & 0xFF) +
-           0.114f * static_cast<float>(c & 0xFF);
-}
-
 struct Motion {
     float dx = 0.0f, dy = 0.0f;
     bool ok = false;
@@ -187,12 +188,6 @@ constexpr int kCoarseBlock = 8;
 constexpr int kCoarseRange = 6;
 constexpr int kFineRange = 3;
 constexpr float kBlockSadMax = 20.0f;   // écart moyen max (niveaux de gris) pour accepter un bloc
-constexpr float kPixelReject = 30.0f;   // écart luma à partir duquel un pixel est rejeté (mouvement)
-
-void toLuma(const int32_t* s, int n, std::vector<float>& L) {
-    L.resize(n);
-    for (int i = 0; i < n; ++i) L[i] = lumaOf(static_cast<uint32_t>(s[i]));
-}
 
 void downsample4(const std::vector<float>& L, int w, int h, std::vector<float>& D, int& dw, int& dh) {
     dw = std::max(1, w / 4);
@@ -300,31 +295,6 @@ void computeMotion(const std::vector<float>& LR, const std::vector<float>& LF, i
 // Les blocs dont le contenu ne colle pas au modèle global (objet en mouvement) gardent leur propre mouvement
 // s'il est plausible, sinon sont rejetés (aucun fantôme).
 // ---------------------------------------------------------------------------------------------
-// Flou par boîte séparable (rayon r, deux passes ~ gaussienne) pour la carte de luminosité locale.
-void boxBlurPlane(std::vector<float>& img, int w, int h, int r) {
-    if (r < 1 || w < 2 || h < 2) return;
-    std::vector<float> tmp(img.size());
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int y = 0; y < h; ++y) {  // horizontal
-            double acc = 0.0;
-            const float* row = &img[static_cast<size_t>(y) * w];
-            for (int x = -r; x <= r; ++x) acc += row[std::min(std::max(x, 0), w - 1)];
-            for (int x = 0; x < w; ++x) {
-                tmp[static_cast<size_t>(y) * w + x] = static_cast<float>(acc / (2 * r + 1));
-                acc += row[std::min(x + r + 1, w - 1)] - row[std::max(x - r, 0)];
-            }
-        }
-        for (int x = 0; x < w; ++x) {  // vertical
-            double acc = 0.0;
-            for (int y = -r; y <= r; ++y) acc += tmp[static_cast<size_t>(std::min(std::max(y, 0), h - 1)) * w + x];
-            for (int y = 0; y < h; ++y) {
-                img[static_cast<size_t>(y) * w + x] = static_cast<float>(acc / (2 * r + 1));
-                acc += tmp[static_cast<size_t>(std::min(y + r + 1, h - 1)) * w + x] - tmp[static_cast<size_t>(std::max(y - r, 0)) * w + x];
-            }
-        }
-    }
-}
-
 void blur121(const std::vector<float>& src, int w, int h, std::vector<float>& dst) {
     std::vector<float> tmp(src.size());
     for (int y = 0; y < h; ++y)
@@ -539,24 +509,6 @@ void refineMotionGlobal(const std::vector<float>& LR, const std::vector<float>& 
         }
 }
 
-inline void sampleBilinear(const int32_t* img, int w, int h, float fx, float fy, float* rgb) {
-    fx = clampf(fx, 0.0f, static_cast<float>(w - 1));
-    fy = clampf(fy, 0.0f, static_cast<float>(h - 1));
-    int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
-    int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
-    float tx = fx - x0, ty = fy - y0;
-    uint32_t c00 = static_cast<uint32_t>(img[static_cast<size_t>(y0) * w + x0]);
-    uint32_t c10 = static_cast<uint32_t>(img[static_cast<size_t>(y0) * w + x1]);
-    uint32_t c01 = static_cast<uint32_t>(img[static_cast<size_t>(y1) * w + x0]);
-    uint32_t c11 = static_cast<uint32_t>(img[static_cast<size_t>(y1) * w + x1]);
-    for (int ch = 0; ch < 3; ++ch) {
-        int sh = 16 - 8 * ch;
-        float a = static_cast<float>((c00 >> sh) & 0xFF), b = static_cast<float>((c10 >> sh) & 0xFF);
-        float c = static_cast<float>((c01 >> sh) & 0xFF), d = static_cast<float>((c11 >> sh) & 0xFF);
-        rgb[ch] = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
-    }
-}
-
 }  // namespace
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -622,140 +574,9 @@ Java_com_pixr_app_NativeEngine_upscale(JNIEnv* env, jobject /*thiz*/, jintArray 
 }
 
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_com_pixr_app_NativeEngine_fuse(JNIEnv* env, jobject /*thiz*/, jobjectArray framesArr, jint w, jint h,
-                                    jint grainPercent) {
-    if (!framesArr || w < 64 || h < 64) return nullptr;
-    const int n = env->GetArrayLength(framesArr);
-    if (n < 2 || n > 8) return nullptr;
-    const int64_t ow = static_cast<int64_t>(w) * 2;
-    const int64_t oh = static_cast<int64_t>(h) * 2;
-    if (ow * oh > 0x7FFFFFFFLL / 2) return nullptr;
-
-    std::vector<jintArray> arrs(n, nullptr);
-    std::vector<jint*> px(n, nullptr);
-    auto releaseAll = [&]() {
-        for (int k = 0; k < n; ++k)
-            if (px[k]) env->ReleaseIntArrayElements(arrs[k], px[k], JNI_ABORT);
-    };
-    for (int k = 0; k < n; ++k) {
-        arrs[k] = static_cast<jintArray>(env->GetObjectArrayElement(framesArr, k));
-        if (!arrs[k] || env->GetArrayLength(arrs[k]) < w * h) { releaseAll(); return nullptr; }
-        px[k] = env->GetIntArrayElements(arrs[k], nullptr);
-        if (!px[k]) { releaseAll(); return nullptr; }
-    }
-
-    // Mouvement de chaque frame (k >= 1) par rapport à la référence (frame 0).
-    std::vector<std::vector<Motion>> motions(n);
-    int gbw = 0, gbh = 0;
-    {
-        std::vector<float> LR, LF;
-        toLuma(px[0], w * h, LR);
-        for (int k = 1; k < n; ++k) {
-            toLuma(px[k], w * h, LF);
-            computeMotion(LR, LF, w, h, motions[k], gbw, gbh);
-        }
-    }
-
-    jintArray outArr = env->NewIntArray(static_cast<jsize>(ow * oh));
-    if (!outArr) { releaseAll(); return nullptr; }
-    jint* out = env->GetIntArrayElements(outArr, nullptr);
-    if (!out) { releaseAll(); return nullptr; }
-
-    const float grain = clampf(grainPercent / 100.0f, 0.0f, 1.0f);
-    Params p{px[0], w, h, 2, 0, 1.0f};
-    constexpr int tileSize = 256;
-    std::vector<float> buf, lp;
-    for (int64_t ty = 0; ty < oh; ty += tileSize) {
-        for (int64_t tx = 0; tx < ow; tx += tileSize) {
-            int tw = static_cast<int>(std::min<int64_t>(tileSize, ow - tx));
-            int th = static_cast<int>(std::min<int64_t>(tileSize, oh - ty));
-            int rx0 = static_cast<int>(std::max<int64_t>(0, tx - kMargin));
-            int ry0 = static_cast<int>(std::max<int64_t>(0, ty - kMargin));
-            int rx1 = static_cast<int>(std::min<int64_t>(ow, tx + tw + kMargin));
-            int ry1 = static_cast<int>(std::min<int64_t>(oh, ty + th + kMargin));
-            int rw = rx1 - rx0, rh = ry1 - ry0;
-            buf.assign(static_cast<size_t>(rw) * rh * 3, 0.0f);
-            lp.assign(buf.size(), 0.0f);
-            upscaleRegion(p, rx0, ry0, rw, rh, buf);   // référence bicubique
-            blur3x3(buf, rw, rh, lp);
-            for (int y = 0; y < th; ++y) {
-                int oy = static_cast<int>(ty) + y;
-                float sy = (oy + 0.5f) * 0.5f - 0.5f;
-                int bgy = std::min(std::max(oy / 2 / kFineBlock, 0), gbh - 1);
-                for (int x = 0; x < tw; ++x) {
-                    int ox = static_cast<int>(tx) + x;
-                    float sx = (ox + 0.5f) * 0.5f - 0.5f;
-                    int bgx = std::min(std::max(ox / 2 / kFineBlock, 0), gbw - 1);
-                    size_t bi = (static_cast<size_t>(y) + (ty - ry0)) * rw + (x + (tx - rx0));
-                    const float* ref = &buf[bi * 3];
-                    const float* low = &lp[bi * 3];
-                    float refL = 0.299f * ref[0] + 0.587f * ref[1] + 0.114f * ref[2];
-                    float acc[3] = {ref[0], ref[1], ref[2]};
-                    float wsum = 1.0f;
-                    for (int k = 1; k < n; ++k) {
-                        const Motion& m = motions[k][static_cast<size_t>(bgy) * gbw + bgx];
-                        if (!m.ok) continue;
-                        float rgb[3];
-                        sampleBilinear(px[k], w, h, sx + m.dx, sy + m.dy, rgb);
-                        float lk = 0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2];
-                        float d = std::fabs(lk - refL);
-                        if (d >= kPixelReject) continue;   // mouvement local : on rejette (pas de fantôme)
-                        float q = d / kPixelReject;
-                        float wk = 1.0f - q * q;
-                        acc[0] += wk * rgb[0]; acc[1] += wk * rgb[1]; acc[2] += wk * rgb[2];
-                        wsum += wk;
-                    }
-                    float inv = 1.0f / wsum;
-                    // Le moyennage atténue le grain : on réinjecte la part d'origine demandée.
-                    float restore = grain * 0.6f * (1.0f - inv);
-                    uint32_t c[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        float v = acc[ch] * inv + restore * (ref[ch] - low[ch]);
-                        c[ch] = static_cast<uint32_t>(clampf(v, 0.0f, 255.0f) + 0.5f);
-                    }
-                    out[static_cast<size_t>(oy) * ow + ox] =
-                        static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
-                }
-            }
-        }
-    }
-    env->ReleaseIntArrayElements(outArr, out, 0);
-    releaseAll();
-    return outArr;
-}
 
 
-// ---------------------------------------------------------------------------------------------
-// Fusion RAW_SENSOR multi-trames (Étape 3) : normalisation Bayer linéaire, alignement sur la
-// luminance 2x2, rejet anti-fantômes, fusion directe des échantillons couleur sur la grille de
-// sortie (régression à noyau gaussien), matrice couleur + gamma sRGB, accentuation douce (texte).
-// 100 % déterministe, aucune IA générative.
-// ---------------------------------------------------------------------------------------------
 namespace {
-
-// Couleur (0=R, 1=G, 2=B) par index raster du motif 2x2 pour RGGB, GRBG, GBRG, BGGR.
-constexpr int kCfaColor[4][4] = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};
-constexpr float kRawReject = 32.0f;  // écart de luminance (0..255) rejetant un échantillon en mouvement
-
-inline float lumaBilinearF(const float* L, int w, int h, float x, float y) {
-    x = clampf(x, 0.0f, static_cast<float>(w) - 1.001f);
-    y = clampf(y, 0.0f, static_cast<float>(h) - 1.001f);
-    const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
-    const float tx = x - x0, ty = y - y0;
-    const float* p = L + static_cast<size_t>(y0) * w + x0;
-    return (p[0] * (1 - tx) + p[1] * tx) * (1 - ty) + (p[w] * (1 - tx) + p[w + 1] * tx) * ty;
-}
-
-// Idem pour les plans de luminance 16 bits (x128).
-inline float lumaBilinearQ(const uint16_t* L, int w, int h, float x, float y) {
-    x = clampf(x, 0.0f, static_cast<float>(w) - 1.001f);
-    y = clampf(y, 0.0f, static_cast<float>(h) - 1.001f);
-    const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
-    const float tx = x - x0, ty = y - y0;
-    const uint16_t* p = L + static_cast<size_t>(y0) * w + x0;
-    return ((p[0] * (1 - tx) + p[1] * tx) * (1 - ty) + (p[w] * (1 - tx) + p[w + 1] * tx) * ty) * (1.0f / 128.0f);
-}
 
 // Débruitage déterministe préservant les contours (filtre bilatéral 5x5 sur luminance + chrominance).
 // Il ne fait que moyenner des pixels réels voisins de valeur proche : aucun détail n'est créé.
@@ -811,543 +632,17 @@ void bilateralDenoiseRgb(std::vector<float>& rgb, int w, int h, float strength, 
     }
 }
 
-struct RawCtx {
-    int w = 0, h = 0, cfa = 0;
-    float black[4] = {0, 0, 0, 0};
-    float invRange = 1.0f;
-    float gainIdx[4] = {1, 1, 1, 1};  // gain de balance des blancs par position du motif
-    float lumaW[4] = {0, 0, 0, 0};    // poids de luminance par position du motif
-};
-
-inline float rawVal(const RawCtx& c, const jshort* d, int x, int y) {
-    const int idx = ((y & 1) << 1) | (x & 1);
-    const float v = static_cast<float>(static_cast<uint16_t>(d[static_cast<size_t>(y) * c.w + x]));
-    return (v - c.black[idx]) * c.invRange * c.gainIdx[idx];
-}
-
-// Luminance (0..255) du bloc 2x2 d'origine paire (bx*2, by*2).
-inline float rawLuma(const RawCtx& c, const jshort* d, int bx, int by) {
-    float acc = 0.0f;
-    for (int j = 0; j < 2; ++j) {
-        for (int i = 0; i < 2; ++i) {
-            const int idx = (j << 1) | i;
-            acc += rawVal(c, d, bx * 2 + i, by * 2 + j) * c.lumaW[idx];
-        }
-    }
-    return acc * 255.0f;
-}
-
-void rawLumaPlane(const RawCtx& c, const jshort* d, std::vector<float>& plane) {
-    const int w2 = c.w / 2, h2 = c.h / 2;
-    plane.resize(static_cast<size_t>(w2) * h2);
-    for (int y = 0; y < h2; ++y)
-        for (int x = 0; x < w2; ++x) plane[static_cast<size_t>(y) * w2 + x] = rawLuma(c, d, x, y);
-}
-
 }  // namespace
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_com_pixr_app_NativeEngine_fuseRawBurst(JNIEnv* env, jobject /*thiz*/, jobjectArray framesArr, jint w, jint h,
-                                            jint cfa, jintArray blackArr, jint whiteLevel, jfloatArray gainsArr,
-                                            jfloatArray ccmArr, jint factor, jintArray cropArr, jboolean textMode,
-                                            jfloatArray toneArr) {
-    if (!framesArr || !blackArr || !gainsArr || !ccmArr || !cropArr || !toneArr) return nullptr;
-    if (env->GetArrayLength(toneArr) < 3) return nullptr;
-    const int n = env->GetArrayLength(framesArr);
-    if (n < 2 || n > 16 || w < 256 || h < 256 || (w & 1) || (h & 1)) return nullptr;
-    gAlignDone = 0; gAlignTotal = n - 1; gTileDone = 0; gTileTotal = 0;
-    if (cfa < 0 || cfa > 3 || factor < 1 || factor > 2 || whiteLevel <= 0) return nullptr;
-    if (env->GetArrayLength(blackArr) < 4 || env->GetArrayLength(gainsArr) < 4 || env->GetArrayLength(ccmArr) < 9 ||
-        env->GetArrayLength(cropArr) < 4)
-        return nullptr;
 
-    jint black[4], crop[4];
-    jfloat gains[4], ccm[9];
-    env->GetIntArrayRegion(blackArr, 0, 4, black);
-    env->GetIntArrayRegion(cropArr, 0, 4, crop);
-    env->GetFloatArrayRegion(gainsArr, 0, 4, gains);
-    env->GetFloatArrayRegion(ccmArr, 0, 9, ccm);
-    if (crop[0] < 0 || crop[1] < 0 || crop[2] > w || crop[3] > h || crop[2] - crop[0] < 2 || crop[3] - crop[1] < 2)
-        return nullptr;
-    const int64_t ow = static_cast<int64_t>(crop[2] - crop[0]) * factor;
-    const int64_t oh = static_cast<int64_t>(crop[3] - crop[1]) * factor;
-    if (ow * oh > 40000000LL) return nullptr;
-
-    std::vector<jshortArray> arrs(n, nullptr);
-    std::vector<jshort*> px(n, nullptr);
-    auto releaseAll = [&]() {
-        for (int k = 0; k < n; ++k)
-            if (px[k]) env->ReleaseShortArrayElements(arrs[k], px[k], JNI_ABORT);
-    };
-    for (int k = 0; k < n; ++k) {
-        arrs[k] = static_cast<jshortArray>(env->GetObjectArrayElement(framesArr, k));
-        if (!arrs[k] || env->GetArrayLength(arrs[k]) < w * h) { releaseAll(); return nullptr; }
-        px[k] = env->GetShortArrayElements(arrs[k], nullptr);
-        if (!px[k]) { releaseAll(); return nullptr; }
-    }
-
-    RawCtx ctx;
-    ctx.w = w; ctx.h = h; ctx.cfa = cfa;
-    for (int i = 0; i < 4; ++i) ctx.black[i] = static_cast<float>(black[i]);
-    // Le niveau de noir de référence est celui du motif ; la plage utile est blanc - noir moyen.
-    const float meanBlack = 0.25f * (ctx.black[0] + ctx.black[1] + ctx.black[2] + ctx.black[3]);
-    ctx.invRange = 1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - meanBlack);
-    const float gainByColor[3] = {gains[0], 0.5f * (gains[1] + gains[2]), gains[3]};
-    const float lumaByColor[3] = {0.299f, 0.2935f, 0.114f};
-    for (int i = 0; i < 4; ++i) {
-        ctx.gainIdx[i] = gainByColor[kCfaColor[cfa][i]];
-        ctx.lumaW[i] = lumaByColor[kCfaColor[cfa][i]];
-    }
-
-    const auto T0 = std::chrono::steady_clock::now();
-    // Alignement : luminance 2x2 (demi-résolution) ; le déplacement est exprimé en pixels de luminance.
-    const int w2 = w / 2, h2 = h / 2;
-    std::vector<float> LR, LF;
-    rawLumaPlane(ctx, px[0], LR);
-    // Rendu : exposition automatique douce (point noir + gain sur le blanc), puis courbe de contraste et
-    // saturation. Statistiques prises sur la luminance linéaire de la trame de référence, dans le recadrage.
-    jfloat tone[3];
-    env->GetFloatArrayRegion(toneArr, 0, 3, tone);
-    const float evGain = std::min(std::max(tone[0], 0.25f), 4.0f);
-    const float contrast = std::min(std::max(tone[1], 0.0f), 1.0f);
-    const float saturation = std::min(std::max(tone[2], 0.0f), 2.0f);
-    float denoise = 0.0f, autoLevels = 1.0f;
-    if (env->GetArrayLength(toneArr) >= 4) {
-        jfloat d = 0.0f;
-        env->GetFloatArrayRegion(toneArr, 3, 1, &d);
-        denoise = std::min(std::max(d, 0.0f), 1.0f);
-    }
-    if (env->GetArrayLength(toneArr) >= 5) env->GetFloatArrayRegion(toneArr, 4, 1, &autoLevels);  // 0 : désactive l'exposition auto (tests)
-    // Bruit du capteur (profil Camera2 : variance = S·x + O, x normalisé 0..1) et accentuation de sortie.
-    float noiseS = 0.0f, noiseO = 0.0f, sharpArg = 0.0f;
-    if (env->GetArrayLength(toneArr) >= 8) {
-        env->GetFloatArrayRegion(toneArr, 6, 1, &noiseS);
-        env->GetFloatArrayRegion(toneArr, 7, 1, &noiseO);
-        if (!(noiseS >= 0.0f) || !(noiseO >= 0.0f)) { noiseS = 0.0f; noiseO = 0.0f; }
-    }
-    if (env->GetArrayLength(toneArr) >= 9) {
-        env->GetFloatArrayRegion(toneArr, 8, 1, &sharpArg);
-        sharpArg = std::min(std::max(sharpArg, 0.0f), 2.0f);
-    }
-    const bool haveNoise = noiseS > 0.0f || noiseO > 0.0f;
-    float shadowLift = 0.0f;
-    if (env->GetArrayLength(toneArr) >= 6) {
-        env->GetFloatArrayRegion(toneArr, 5, 1, &shadowLift);
-        shadowLift = std::min(std::max(shadowLift, 0.0f), 1.0f);
-    }
-    float blackPt = 0.0f, autoGain = 1.0f;
-    {
-        constexpr int kBins = 1024;
-        std::vector<int> hist(kBins, 0);
-        int64_t total = 0;
-        const int bx0 = crop[0] / 2, bx1 = std::max(bx0 + 1, crop[2] / 2);
-        const int by0 = crop[1] / 2, by1 = std::max(by0 + 1, crop[3] / 2);
-        for (int y = by0; y < std::min(by1, h2); ++y)
-            for (int x = bx0; x < std::min(bx1, w2); ++x) {
-                const float l = std::min(std::max(LR[static_cast<size_t>(y) * w2 + x] / 255.0f, 0.0f), 1.0f);
-                ++hist[std::min(static_cast<int>(l * (kBins - 1) + 0.5f), kBins - 1)];
-                ++total;
-            }
-        if (total > 0 && autoLevels > 0.5f) {
-            auto pct = [&](double q) {
-                const int64_t target = static_cast<int64_t>(q * static_cast<double>(total));
-                int64_t acc = 0;
-                for (int i = 0; i < kBins; ++i) { acc += hist[i]; if (acc >= target) return static_cast<float>(i) / (kBins - 1); }
-                return 1.0f;
-            };
-            blackPt = std::min(pct(0.002), 0.04f);
-            const float white = std::max(pct(0.997), blackPt + 0.05f);
-            autoGain = std::min(std::max(0.94f / (white - blackPt), 1.0f), 2.5f);
-        }
-    }
-    const float toneGain = autoGain * evGain;
-    std::vector<std::vector<Motion>> motions(n);
-    int gbw = 0, gbh = 0;
-    // Plans de luminance des trames, conservés en 16 bits (x128) : le rejet de mouvement par pixel s'y réfère
-    // au lieu de recalculer la luminance depuis le RAW à chaque échantillon.
-    std::vector<std::vector<uint16_t>> lumaQ(n);
-    {
-        // Chaque trame s'aligne indépendamment sur la référence : on les traite en parallèle.
-        std::vector<int> gbws(n, 0), gbhs(n, 0);
-        std::atomic<int> nextFrame{1};
-        auto alignWorker = [&]() {
-            std::vector<float> lf;
-            for (;;) {
-                const int k = nextFrame.fetch_add(1);
-                if (k >= n) break;
-                rawLumaPlane(ctx, px[k], lf);
-                lumaQ[k].resize(lf.size());
-                for (size_t i = 0; i < lf.size(); ++i)
-                    lumaQ[k][i] = static_cast<uint16_t>(std::min(std::max(lf[i], 0.0f) * 128.0f + 0.5f, 65535.0f));
-                computeMotion(LR, lf, w2, h2, motions[k], gbws[k], gbhs[k]);
-                gAlignDone.fetch_add(1);
-            }
-        };
-        unsigned na = std::thread::hardware_concurrency();
-        if (const char* es = benchEnv("PIXR_THREADS")) na = static_cast<unsigned>(std::atoi(es));  // banc de test uniquement
-        na = std::min(std::max(na, 1u), 4u);
-        na = std::min<unsigned>(na, static_cast<unsigned>(n - 1));
-        if (na <= 1) {
-            alignWorker();
-        } else {
-            std::vector<std::thread> pool;
-            for (unsigned t = 1; t < na; ++t) pool.emplace_back(alignWorker);
-            alignWorker();
-            for (auto& th : pool) th.join();
-        }
-        gbw = gbws[1];
-        gbh = gbhs[1];
-    }
-    if (benchEnv("PIXR_DEBUG")) std::fprintf(stderr, "temps alignement: %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count());
-    jintArray outArr = env->NewIntArray(static_cast<jsize>(ow * oh));
-    if (!outArr) { releaseAll(); return nullptr; }
-    jint* out = env->GetIntArrayElements(outArr, nullptr);
-    if (!out) { releaseAll(); return nullptr; }
-
-    // Noyau gaussien ADAPTATIF, tabulé sur d² ∈ [0, 4) : étroit là où l'image a du détail (on garde la finesse
-    // que la rafale permet de retrouver), large dans les zones plates (on moyenne davantage : plus de bruit retiré
-    // là où il n'y a rien à perdre). Le niveau vient du gradient de la trame de référence légèrement lissée.
-    constexpr int kLevels = 6;
-    float sigmaFlat = factor == 2 ? 0.70f : 0.80f;
-    float sigmaDetail = factor == 2 ? 0.38f : 0.38f;
-    if (const char* es = benchEnv("PIXR_SIGMA_FLAT")) sigmaFlat = static_cast<float>(std::atoi(es)) / 100.0f;      // banc de test
-    if (const char* es = benchEnv("PIXR_SIGMA_DETAIL")) sigmaDetail = static_cast<float>(std::atoi(es)) / 100.0f;  // banc de test
-    constexpr int kLutN = 512;
-    std::vector<float> wlk(static_cast<size_t>(kLevels) * kLutN);
-    for (int l = 0; l < kLevels; ++l) {
-        const float sg = sigmaFlat + (sigmaDetail - sigmaFlat) * static_cast<float>(l) / (kLevels - 1);
-        for (int i = 0; i < kLutN; ++i)
-            wlk[static_cast<size_t>(l) * kLutN + i] = std::exp(-(static_cast<float>(i) / 128.0f) / (2.0f * sg * sg));
-    }
-    const float gainAvg = 0.25f * (ctx.gainIdx[0] + ctx.gainIdx[1] + ctx.gainIdx[2] + ctx.gainIdx[3]);
-    // Écart-type du bruit (en valeur normalisée 0..1, gains appliqués) d'un pixel de luminosité linéaire lumaLin255.
-    auto sigmaOfLuma = [&](float lumaLin255) {
-        const float x = clampf(lumaLin255 / 255.0f / std::max(gainAvg, 0.1f), 0.0f, 1.0f);
-        return gainAvg * std::sqrt(noiseS * x + noiseO);
-    };
-    std::vector<uint8_t> levelMap(static_cast<size_t>(w2) * h2, 0);
-    {
-        // Mesure du détail sur les pixels BRUTS de même couleur (distance 2) : la réduction en luminance 2x2 efface
-        // justement les détails les plus fins (période ~5 px), ceux qu'on veut garder nets.
-        std::vector<float> gmap(static_cast<size_t>(w2) * h2, 0.0f);
-        const jshort* ref = px[0];
-        for (int by = 0; by < h2; ++by)
-            for (int bx = 0; bx < w2; ++bx) {
-                float acc = 0.0f;
-                for (int j = 0; j < 2; ++j)
-                    for (int i = 0; i < 2; ++i) {
-                        const int x = bx * 2 + i, y = by * 2 + j;
-                        const float v0 = rawVal(ctx, ref, x, y);
-                        const float vx = (x + 2 < w) ? rawVal(ctx, ref, x + 2, y) : v0;
-                        const float vy = (y + 2 < h) ? rawVal(ctx, ref, x, y + 2) : v0;
-                        acc += std::fabs(vx - v0) + std::fabs(vy - v0);
-                    }
-                gmap[static_cast<size_t>(by) * w2 + bx] = acc * 255.0f * 0.125f;
-            }
-        {
-            std::vector<float> sm;
-            blur121(gmap, w2, h2, sm);
-            gmap.swap(sm);
-        }
-        // Seuils ABSOLUS tirés du bruit du capteur (et non des pixels les moins détaillés de l'image : sur une scène
-        // entièrement texturée, comme de l'herbe, tout aurait été classé « plat » et fortement flouté).
-        float gLoFallback = 1.5f, gHiFallback = 8.5f;
-        if (!haveNoise) {
-            std::vector<float> samp;
-            for (size_t i = 0; i < gmap.size(); i += 7) samp.push_back(gmap[i]);
-            std::nth_element(samp.begin(), samp.begin() + samp.size() / 6, samp.end());
-            gLoFallback = std::min(std::max(1.5f, 1.5f * samp[samp.size() / 6]), 4.0f);
-            gHiFallback = gLoFallback + 7.0f;
-        }
-        for (size_t i = 0; i < gmap.size(); ++i) {
-            float gLo = gLoFallback, gHi = gHiFallback;
-            if (haveNoise) {
-                const float gn = std::min(170.0f * sigmaOfLuma(LR[i]), 12.0f);   // niveau du gradient dû au seul bruit (après lissage)
-                gLo = 0.9f * gn + 0.4f;
-                gHi = gLo + 3.0f * gn + 3.0f;
-            }
-            const float t = clampf((gmap[i] - gLo) / (gHi - gLo), 0.0f, 1.0f);
-            levelMap[i] = static_cast<uint8_t>(t * (kLevels - 1) + 0.5f);
-        }
-        if (benchEnv("PIXR_DEBUG")) {
-            int hist[kLevels] = {0};
-            for (uint8_t v : levelMap) ++hist[v];
-            std::fprintf(stderr, "niveaux de noyau (0=large..5=fin): repli: gLo=%.2f gHi=%.2f", gLoFallback, gHiFallback);
-            for (int l = 0; l < kLevels; ++l) std::fprintf(stderr, " [%d]=%d", l, hist[l]);
-            // zone du réseau fin (luma 20..95 x 20..75)
-            int roi[kLevels] = {0};
-            for (int y = 20; y < 75 && y < h2; ++y) for (int x = 20; x < 95 && x < w2; ++x) ++roi[levelMap[static_cast<size_t>(y) * w2 + x]];
-            std::fprintf(stderr, " | zone fine:");
-            for (int l = 0; l < kLevels; ++l) std::fprintf(stderr, " [%d]=%d", l, roi[l]);
-            std::fprintf(stderr, "\n");
-        }
-    }
-    // Tonalité locale : remonte les ombres d'après la luminosité locale (carte très lissée de la référence).
-    // gain = (cible / luminosité locale)^force, borné, appliqué en lumière linéaire ; 1 dans les zones claires.
-    std::vector<float> gainMap;
-    if (shadowLift > 0.001f) {
-        std::vector<float> loc(LR);
-        boxBlurPlane(loc, w2, h2, std::max(8, std::min(w2, h2) / 24));
-        gainMap.resize(loc.size());
-        const float target = 0.22f * 255.0f * 0.5f;   // luminosité linéaire visée pour les ombres (dans l'échelle de LR)
-        for (size_t i = 0; i < loc.size(); ++i) {
-            const float l = std::max(loc[i] * toneGain, 1.0f);
-            gainMap[i] = std::min(std::max(std::pow(target / l, shadowLift), 1.0f), 2.2f);
-        }
-    }
-    // Gamma sRGB tabulé (valeur linéaire 0..1 -> 0..255).
-    constexpr int kGammaN = 4096;
-    std::vector<float> gammaLut(kGammaN + 1);
-    for (int i = 0; i <= kGammaN; ++i) {
-        float v = static_cast<float>(i) / kGammaN;
-        float e = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
-        gammaLut[i] = clampf(e, 0.0f, 1.0f) * 255.0f;
-    }
-
-    const float invF = 1.0f / static_cast<float>(factor);
-    // Accentuation de sortie (réglable) : compense le flou inévitable du démosaïçage et du rééchantillonnage ; plus forte à ×2.
-    const float sharpen = std::max(sharpArg * (factor == 2 ? 1.25f : 1.0f), textMode ? 0.6f : 0.0f);
-    const float sharpTau = 1.5f + 10.0f * denoise;   // seuil doux : on n'accentue pas le bruit
-    constexpr int tileSize = 128;
-    const auto T1 = std::chrono::steady_clock::now();
-    // Rayon au-delà duquel le poids du noyau est négligeable (< 0,4 %) : on saute ces échantillons.
-    float cut2[kLevels];
-    for (int l = 0; l < kLevels; ++l) {
-        const float sg = sigmaFlat + (sigmaDetail - sigmaFlat) * static_cast<float>(l) / (kLevels - 1);
-        cut2[l] = std::min(4.0f, 11.0f * sg * sg);
-    }
-    float scaleP[4];
-    int colP[4];
-    for (int i = 0; i < 4; ++i) { scaleP[i] = ctx.invRange * ctx.gainIdx[i]; colP[i] = kCfaColor[cfa][i]; }
-    auto doTile = [&](int64_t tx, int64_t ty, std::vector<float>& buf, std::vector<float>& lp, std::vector<float>& dnTmp) {
-            const int tw = static_cast<int>(std::min<int64_t>(tileSize, ow - tx));
-            const int th = static_cast<int>(std::min<int64_t>(tileSize, oh - ty));
-            constexpr int kHalo = 3;
-            const int rx0 = static_cast<int>(std::max<int64_t>(0, tx - kHalo));
-            const int ry0 = static_cast<int>(std::max<int64_t>(0, ty - kHalo));
-            const int rx1 = static_cast<int>(std::min<int64_t>(ow, tx + tw + kHalo));
-            const int ry1 = static_cast<int>(std::min<int64_t>(oh, ty + th + kHalo));
-            const int rw = rx1 - rx0, rh = ry1 - ry0;
-            buf.assign(static_cast<size_t>(rw) * rh * 3, 0.0f);
-            for (int y = 0; y < rh; ++y) {
-                const float py = static_cast<float>(crop[1]) + (static_cast<float>(ry0 + y) + 0.5f) * invF - 0.5f;
-                const int lby = std::min(std::max(static_cast<int>(std::max(py, 0.0f)) >> 1, 0), h2 - 1);
-                const int bgy = std::min(std::max(static_cast<int>(std::max(py, 0.0f)) >> 5, 0), gbh - 1);
-                for (int x = 0; x < rw; ++x) {
-                    const float pxf = static_cast<float>(crop[0]) + (static_cast<float>(rx0 + x) + 0.5f) * invF - 0.5f;
-                    const int lbx = std::min(std::max(static_cast<int>(std::max(pxf, 0.0f)) >> 1, 0), w2 - 1);
-                    const int bgx = std::min(std::max(static_cast<int>(std::max(pxf, 0.0f)) >> 5, 0), gbw - 1);
-                    // Luminance de référence au point exact (bilinéaire) et seuil de rejet adapté au bruit : à bas ISO, deux
-                    // images doivent concorder de près pour être fusionnées (sinon on étale les détails fins).
-                    const float refL = lumaBilinearF(LR.data(), w2, h2, (pxf - 0.5f) * 0.5f, (py - 0.5f) * 0.5f);
-                    const float rejectT = haveNoise ? clampf(5.7f * 255.0f * 0.52f * sigmaOfLuma(refL), 5.0f, kRawReject) : kRawReject;
-                    const int lvl = levelMap[static_cast<size_t>(lby) * w2 + lbx];
-                    float acc[3], ws[3];
-                    auto gather = [&](const float* lutRow, float cutL) {
-                    acc[0] = acc[1] = acc[2] = 0.0f; ws[0] = ws[1] = ws[2] = 0.0f;
-                    for (int k = 0; k < n; ++k) {
-                        float qx = pxf, qy = py, wk = 1.0f;
-                        if (k > 0) {
-                            const Motion& m = motions[k][static_cast<size_t>(bgy) * gbw + bgx];
-                            if (!m.ok) continue;
-                            qx = pxf + 2.0f * m.dx;
-                            qy = py + 2.0f * m.dy;
-                            if (qx < 0.0f || qy < 0.0f || qx > static_cast<float>(w - 1) || qy > static_cast<float>(h - 1))
-                                continue;
-                            const float d = std::fabs(lumaBilinearQ(lumaQ[k].data(), w2, h2, (qx - 0.5f) * 0.5f, (qy - 0.5f) * 0.5f) - refL);
-                            if (d >= rejectT) continue;  // mouvement local : pas de fantôme
-                            const float q = d / rejectT;
-                            wk = (1.0f - q * q) * m.q;
-                        }
-                        // Fenêtre 4x4 autour de la position : constantes par parité (couleur, noir, échelle) hors boucle.
-                        const int ix = static_cast<int>(qx);   // qx, qy >= 0 ici
-                        const int iy = static_cast<int>(qy);
-                        const int xa = std::max(ix - 1, 0), xb = std::min(ix + 2, w - 1);
-                        const int ya = std::max(iy - 1, 0), yb = std::min(iy + 2, h - 1);
-                        const jshort* data = px[k];
-                        for (int yy = ya; yy <= yb; ++yy) {
-                            const float dy = static_cast<float>(yy) - qy;
-                            const float dy2 = dy * dy;
-                            if (dy2 >= cutL) continue;
-                            const jshort* rp = data + static_cast<size_t>(yy) * w;
-                            const int yp = (yy & 1) << 1;
-                            for (int xx = xa; xx <= xb; ++xx) {
-                                const float dx = static_cast<float>(xx) - qx;
-                                const float d2 = dx * dx + dy2;
-                                if (d2 >= cutL) continue;
-                                const int pi = yp | (xx & 1);
-                                const float val = (static_cast<float>(static_cast<uint16_t>(rp[xx])) - ctx.black[pi]) * scaleP[pi];
-                                const float wgt = wk * lutRow[static_cast<int>(d2 * 128.0f)];
-                                const int col = colP[pi];
-                                acc[col] += wgt * val;
-                                ws[col] += wgt;
-                            }
-                        }
-                    }
-                    };
-                    gather(&wlk[static_cast<size_t>(lvl) * kLutN], cut2[lvl]);
-                    // Trame(s) trop peu nombreuses ou occultées : une couleur peut manquer dans le petit rayon du noyau fin.
-                    // On reprend alors avec le noyau large complet plutôt que de laisser un pixel sans mesure.
-                    if (lvl > 0 && (ws[0] < 0.05f || ws[1] < 0.05f || ws[2] < 0.05f)) gather(&wlk[0], cut2[0]);
-                    float v[3];
-                    for (int c = 0; c < 3; ++c) v[c] = ws[c] > 1e-6f ? std::min(acc[c] / ws[c], 1.0f) : 0.0f;
-                    float* o = &buf[(static_cast<size_t>(y) * rw + x) * 3];
-                    const float localGain = gainMap.empty() ? 1.0f : gainMap[static_cast<size_t>(lby) * w2 + lbx];
-                    float g[3];
-                    for (int r = 0; r < 3; ++r) {
-                        float lin = ccm[r * 3] * v[0] + ccm[r * 3 + 1] * v[1] + ccm[r * 3 + 2] * v[2];
-                        lin = clampf((lin - blackPt) * toneGain * localGain, 0.0f, 1.0f);
-                        g[r] = gammaLut[static_cast<int>(lin * kGammaN + 0.5f)] * (1.0f / 255.0f);
-                    }
-                    // Contraste : S-curve douce (smoothstep) mélangée à l'identité, sur chaque canal.
-                    for (int r = 0; r < 3; ++r) {
-                        const float x = g[r];
-                        g[r] = x + contrast * (x * x * (3.0f - 2.0f * x) - x);
-                    }
-                    // Saturation autour de la luminance (préserve les gris neutres).
-                    const float yl = 0.2126f * g[0] + 0.7152f * g[1] + 0.0722f * g[2];
-                    for (int r = 0; r < 3; ++r) o[r] = clampf(yl + saturation * (g[r] - yl), 0.0f, 1.0f) * 255.0f;
-                }
-            }
-            if (denoise > 0.0f) bilateralDenoiseRgb(buf, rw, rh, denoise, dnTmp);
-            if (sharpen > 0.0f) {
-                lp.assign(buf.size(), 0.0f);
-                blur3x3(buf, rw, rh, lp);
-            }
-            for (int y = 0; y < th; ++y) {
-                const int by = static_cast<int>(ty) + y - ry0;
-                for (int x = 0; x < tw; ++x) {
-                    const int bx = static_cast<int>(tx) + x - rx0;
-                    const size_t bi = (static_cast<size_t>(by) * rw + bx) * 3;
-                    uint32_t c[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        float val = buf[bi + ch];
-                        if (sharpen > 0.0f) {
-                            const float dd = val - lp[bi + ch];
-                            val += sharpen * dd * (std::fabs(dd) / (std::fabs(dd) + sharpTau));
-                        }
-                        c[ch] = static_cast<uint32_t>(clampf(val, 0.0f, 255.0f) + 0.5f);
-                    }
-                    out[(ty + y) * ow + (tx + x)] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
-                }
-            }
-    };
-    // Les tuiles sont indépendantes : on les répartit sur les cœurs disponibles.
-    std::vector<std::pair<int64_t, int64_t>> tiles;
-    for (int64_t ty = 0; ty < oh; ty += tileSize)
-        for (int64_t tx = 0; tx < ow; tx += tileSize) tiles.emplace_back(tx, ty);
-    unsigned nthreads = std::thread::hardware_concurrency();
-    if (const char* es = benchEnv("PIXR_THREADS")) nthreads = static_cast<unsigned>(std::atoi(es));  // banc de test uniquement
-    nthreads = std::min(std::max(nthreads, 1u), 6u);
-    nthreads = std::min<unsigned>(nthreads, static_cast<unsigned>(tiles.size()));
-    gTileTotal = static_cast<int>(tiles.size());
-    std::atomic<size_t> nextTile{0};
-    auto worker = [&]() {
-        std::vector<float> buf, lp, dnTmp;
-        for (;;) {
-            const size_t i = nextTile.fetch_add(1);
-            if (i >= tiles.size()) break;
-            doTile(tiles[i].first, tiles[i].second, buf, lp, dnTmp);
-            gTileDone.fetch_add(1);
-        }
-    };
-    if (nthreads <= 1) {
-        worker();
-    } else {
-        std::vector<std::thread> pool;
-        for (unsigned t = 1; t < nthreads; ++t) pool.emplace_back(worker);
-        worker();
-        for (auto& th : pool) th.join();
-    }
-    if (benchEnv("PIXR_DEBUG")) std::fprintf(stderr, "temps fusion (tuiles, %u fils): %.2f s ; total %.2f s\n", nthreads, std::chrono::duration<double>(std::chrono::steady_clock::now() - T1).count(), std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count());
-    env->ReleaseIntArrayElements(outArr, out, 0);
-    releaseAll();
-    return outArr;
-}
-
-// Progression 0..1 de la fusion RAW en cours : 25 % alignement, 75 % fusion des tuiles.
+// Progression 0..1 du traitement natif en cours (alignement puis tuiles), lue par l'application.
 extern "C" JNIEXPORT jfloat JNICALL
-Java_com_pixr_app_NativeEngine_rawProgress(JNIEnv* /*env*/, jobject /*thiz*/) {
+Java_com_pixr_app_NativeEngine_progress(JNIEnv* /*env*/, jobject /*thiz*/) {
     const int at = gAlignTotal.load(), tt = gTileTotal.load();
     const float a = at > 0 ? static_cast<float>(gAlignDone.load()) / at : 0.0f;
     const float t = tt > 0 ? static_cast<float>(gTileDone.load()) / tt : 0.0f;
     if (at == 0) return clampf(t, 0.0f, 1.0f);   // traitement sans alignement (photo seule)
     return clampf(0.25f * a + 0.75f * t, 0.0f, 1.0f);
-}
-
-// Aperçu instantané d'UNE trame RAW (pas de fusion) : superpixels 2x2 moyennés sur des blocs de 2*step pixels,
-// balance des blancs, matrice couleur, exposition automatique, gamma sRGB, contraste et saturation.
-// Sortie ARGB de taille (w / (2*step)) x (h / (2*step)). Sert à afficher la photo dans le Labo dès la prise.
-extern "C" JNIEXPORT jintArray JNICALL
-Java_com_pixr_app_NativeEngine_rawPreview(JNIEnv* env, jobject /*thiz*/, jshortArray frameArr, jint w, jint h, jint cfa,
-                                          jintArray blackArr, jint whiteLevel, jfloatArray gainsArr, jfloatArray ccmArr,
-                                          jfloatArray toneArr, jint step) {
-    if (!frameArr || !blackArr || !gainsArr || !ccmArr || !toneArr) return nullptr;
-    if (w < 4 || h < 4 || cfa < 0 || cfa > 3 || step < 1 || whiteLevel <= 0) return nullptr;
-    if (env->GetArrayLength(frameArr) < w * h || env->GetArrayLength(blackArr) < 4 || env->GetArrayLength(gainsArr) < 4 ||
-        env->GetArrayLength(ccmArr) < 9 || env->GetArrayLength(toneArr) < 3)
-        return nullptr;
-    jint black[4];
-    jfloat gains[4], ccm[9], tone[3];
-    env->GetIntArrayRegion(blackArr, 0, 4, black);
-    env->GetFloatArrayRegion(gainsArr, 0, 4, gains);
-    env->GetFloatArrayRegion(ccmArr, 0, 9, ccm);
-    env->GetFloatArrayRegion(toneArr, 0, 3, tone);
-    const int blk = 2 * step;
-    const int ow = w / blk, oh = h / blk;
-    if (ow < 1 || oh < 1) return nullptr;
-    jshort* d = env->GetShortArrayElements(frameArr, nullptr);
-    if (!d) return nullptr;
-    const float meanBlack = 0.25f * (black[0] + black[1] + black[2] + black[3]);
-    const float inv = 1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - meanBlack);
-    const float gainByColor[3] = {gains[0], 0.5f * (gains[1] + gains[2]), gains[3]};
-    std::vector<float> rgb(static_cast<size_t>(ow) * oh * 3);
-    for (int oy = 0; oy < oh; ++oy)
-        for (int ox = 0; ox < ow; ++ox) {
-            float acc[3] = {0, 0, 0}, cnt[3] = {0, 0, 0};
-            for (int y = oy * blk; y < oy * blk + blk; ++y)
-                for (int x = ox * blk; x < ox * blk + blk; ++x) {
-                    const int pi = ((y & 1) << 1) | (x & 1);
-                    const int col = kCfaColor[cfa][pi];
-                    const float v = (static_cast<float>(static_cast<uint16_t>(d[static_cast<size_t>(y) * w + x])) - black[pi]) * inv;
-                    acc[col] += v * gainByColor[col];
-                    cnt[col] += 1.0f;
-                }
-            float c[3];
-            for (int k = 0; k < 3; ++k) c[k] = cnt[k] > 0 ? acc[k] / cnt[k] : 0.0f;
-            float* o = &rgb[(static_cast<size_t>(oy) * ow + ox) * 3];
-            for (int r = 0; r < 3; ++r) o[r] = std::max(0.0f, ccm[r * 3] * c[0] + ccm[r * 3 + 1] * c[1] + ccm[r * 3 + 2] * c[2]);
-        }
-    env->ReleaseShortArrayElements(frameArr, d, JNI_ABORT);
-    // Exposition automatique douce (même principe que la fusion) : point noir 0,2 %, blanc 99,7 %.
-    std::vector<float> lum(static_cast<size_t>(ow) * oh);
-    for (size_t i = 0; i < lum.size(); ++i) lum[i] = 0.2126f * rgb[i * 3] + 0.7152f * rgb[i * 3 + 1] + 0.0722f * rgb[i * 3 + 2];
-    std::vector<float> srt(lum);
-    const size_t lo = srt.size() * 2 / 1000, hi = std::min(srt.size() - 1, srt.size() * 997 / 1000);
-    std::nth_element(srt.begin(), srt.begin() + lo, srt.end());
-    const float bp = std::min(srt[lo], 0.04f);
-    std::nth_element(srt.begin(), srt.begin() + hi, srt.end());
-    const float wp = std::max(srt[hi], bp + 0.05f);
-    const float gain = std::min(std::max(0.94f / (wp - bp), 1.0f), 2.5f) * std::min(std::max(tone[0], 0.25f), 4.0f);
-    const float contrast = clampf(tone[1], 0.0f, 1.0f), saturation = clampf(tone[2], 0.0f, 2.0f);
-    jintArray outArr = env->NewIntArray(ow * oh);
-    if (!outArr) return nullptr;
-    std::vector<jint> out(static_cast<size_t>(ow) * oh);
-    for (size_t i = 0; i < out.size(); ++i) {
-        float g[3];
-        for (int r = 0; r < 3; ++r) {
-            const float lin = clampf((rgb[i * 3 + r] - bp) * gain, 0.0f, 1.0f);
-            float e = lin <= 0.0031308f ? 12.92f * lin : 1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f;
-            e = clampf(e, 0.0f, 1.0f);
-            g[r] = e + contrast * (e * e * (3.0f - 2.0f * e) - e);
-        }
-        const float yl = 0.2126f * g[0] + 0.7152f * g[1] + 0.0722f * g[2];
-        uint32_t c[3];
-        for (int r = 0; r < 3; ++r) c[r] = static_cast<uint32_t>(clampf(yl + saturation * (g[r] - yl), 0.0f, 1.0f) * 255.0f + 0.5f);
-        out[i] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
-    }
-    env->SetIntArrayRegion(outArr, 0, ow * oh, out.data());
-    return outArr;
 }
 
 // =============================================================================================
@@ -1428,6 +723,72 @@ struct Tone {
     }
 };
 
+
+// Carte de luminosité locale (basse résolution, floutée) : sert à éclaircir les ombres, tasser les hautes lumières
+// et renforcer le contraste local sans toucher aux détails fins. C'est une simple échelle de valeurs : aucun contenu créé.
+struct LumaMap {
+    int bw = 1, mw = 1, mh = 1;
+    std::vector<float> m;
+    void build(const jint* px, int w, int h) {
+        bw = std::max(8, (std::max(w, h) + 159) / 160);
+        mw = (w + bw - 1) / bw; mh = (h + bw - 1) / bw;
+        std::vector<double> acc(static_cast<size_t>(mw) * mh, 0.0);
+        std::vector<int> cnt(acc.size(), 0);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const size_t k = static_cast<size_t>(y / bw) * mw + x / bw;
+                acc[k] += lumaArgb(static_cast<uint32_t>(px[static_cast<size_t>(y) * w + x]));
+                cnt[k]++;
+            }
+        m.assign(acc.size(), 0.0f);
+        for (size_t i = 0; i < m.size(); ++i) m[i] = cnt[i] ? static_cast<float>(acc[i] / cnt[i]) : 0.0f;
+        std::vector<float> tmp(m.size());
+        for (int pass = 0; pass < 3; ++pass) {   // flou 3x3 répété : rayon effectif de plusieurs blocs
+            for (int y = 0; y < mh; ++y)
+                for (int x = 0; x < mw; ++x) {
+                    float s = 0; int n = 0;
+                    for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, mh - 1); ++yy)
+                        for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, mw - 1); ++xx) { s += m[static_cast<size_t>(yy) * mw + xx]; ++n; }
+                    tmp[static_cast<size_t>(y) * mw + x] = s / n;
+                }
+            m.swap(tmp);
+        }
+    }
+    float at(int x, int y) const {
+        const float fx = clampf((x + 0.5f) / bw - 0.5f, 0.0f, static_cast<float>(mw - 1));
+        const float fy = clampf((y + 0.5f) / bw - 0.5f, 0.0f, static_cast<float>(mh - 1));
+        const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy);
+        const int x1 = std::min(x0 + 1, mw - 1), y1 = std::min(y0 + 1, mh - 1);
+        const float tx = fx - x0, ty = fy - y0;
+        const float* p = m.data();
+        return (p[static_cast<size_t>(y0) * mw + x0] * (1 - tx) + p[static_cast<size_t>(y0) * mw + x1] * tx) * (1 - ty) +
+               (p[static_cast<size_t>(y1) * mw + x0] * (1 - tx) + p[static_cast<size_t>(y1) * mw + x1] * tx) * ty;
+    }
+};
+
+// Balance des blancs : gains R et B ramenant au gris les pixels déjà presque neutres (ni noirs, ni brûlés, ni très
+// colorés). Une dominante forte et uniforme (herbe, coucher de soleil) n'est pas touchée : gains bornés à ±10 %.
+void estimateWhiteBalance(const jint* px, int w, int h, float strength, float gains[3]) {
+    gains[0] = gains[1] = gains[2] = 1.0f;
+    if (strength <= 0.0f) return;
+    double sr = 0, sg = 0, sb = 0;
+    long n = 0, total = 0;
+    const int step = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(w) * h / 400000.0)));
+    for (int y = 0; y < h; y += step)
+        for (int x = 0; x < w; x += step) {
+            const uint32_t c = static_cast<uint32_t>(px[static_cast<size_t>(y) * w + x]);
+            const float r = static_cast<float>((c >> 16) & 0xFF), g = static_cast<float>((c >> 8) & 0xFF), b = static_cast<float>(c & 0xFF);
+            ++total;
+            const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b));
+            if (mx < 30.0f || mx > 235.0f || (mx - mn) > 0.30f * mx) continue;
+            sr += r; sg += g; sb += b; ++n;
+        }
+    if (n < total / 50 || sg <= 0 || sr <= 0 || sb <= 0) return;
+    const float gr = clampf(static_cast<float>(sg / sr), 0.90f, 1.10f), gb = clampf(static_cast<float>(sg / sb), 0.90f, 1.10f);
+    gains[0] = 1.0f + (gr - 1.0f) * strength;
+    gains[2] = 1.0f + (gb - 1.0f) * strength;
+}
+
 template <typename F>
 void parallelTiles(int64_t ow, int64_t oh, int tileSize, F&& fn) {
     std::vector<std::pair<int64_t, int64_t>> tiles;
@@ -1505,27 +866,38 @@ Java_com_pixr_app_NativeEngine_analyzeImage(JNIEnv* env, jobject /*thiz*/, jintA
 // Amélioration automatique d'une photo seule, à résolution d'origine.
 // params : [σ bruit (0..255), déblocage 0..1, débruitage 0..1, noir, blanc, contraste 0..1, saturation, accentuation,
 //           garde-fou k (multiple de σ ; 0 = désactivé)].
-// Garde-fou : la modification locale (hors courbe de tonalité globale) est bornée à ±max(k·σ, 2) niveaux en
-// luminance, + 6 niveaux si déblocage ; au-delà, on revient à l'original. Aucun contenu nouveau n'est possible.
+//           plancher du garde-fou (niveaux), ombres 0..1, hautes lumières 0..1, clarté 0..1, balance des blancs 0..1].
+// Garde-fou : la modification locale (hors tonalité) est bornée à ±max(k·σ, plancher) niveaux en luminance,
+// + 6 niveaux si déblocage ; au-delà, on revient à l'original. Aucun contenu nouveau n'est possible.
+// La tonalité (courbe, ombres, hautes lumières, clarté, balance des blancs) ne fait que changer l'échelle des valeurs.
 extern "C" JNIEXPORT jintArray JNICALL
 Java_com_pixr_app_NativeEngine_autoEnhance(JNIEnv* env, jobject /*thiz*/, jintArray srcArr, jint w, jint h, jfloatArray parArr) {
-    if (!srcArr || !parArr || w < 16 || h < 16 || env->GetArrayLength(srcArr) < w * h || env->GetArrayLength(parArr) < 9)
+    if (!srcArr || !parArr || w < 16 || h < 16 || env->GetArrayLength(srcArr) < w * h || env->GetArrayLength(parArr) < 14)
         return nullptr;
     if (static_cast<int64_t>(w) * h > 60000000LL) return nullptr;
-    jfloat par[9];
-    env->GetFloatArrayRegion(parArr, 0, 9, par);
+    jfloat par[14];
+    env->GetFloatArrayRegion(parArr, 0, 14, par);
     const float sigma = clampf(par[0], 0.0f, 40.0f), deblock = clampf(par[1], 0.0f, 1.0f), denoise = clampf(par[2], 0.0f, 1.0f);
     Tone tone;
     tone.black = par[3]; tone.white = par[4]; tone.contrast = clampf(par[5], 0.0f, 1.0f); tone.saturation = clampf(par[6], 0.0f, 2.0f);
     const float sharpen = clampf(par[7], 0.0f, 2.0f), guardK = clampf(par[8], 0.0f, 10.0f);
+    const float guardFloor = clampf(par[9], 0.0f, 20.0f);
+    const float shadows = clampf(par[10], 0.0f, 1.0f), highlights = clampf(par[11], 0.0f, 1.0f);
+    const float clarity = clampf(par[12], 0.0f, 1.0f), wbStrength = clampf(par[13], 0.0f, 1.0f);
     jint* px = env->GetIntArrayElements(srcArr, nullptr);
     if (!px) return nullptr;
     jintArray outArr = env->NewIntArray(w * h);
     if (!outArr) { env->ReleaseIntArrayElements(srcArr, px, JNI_ABORT); return nullptr; }
     std::vector<jint> out(static_cast<size_t>(w) * h);
-    const float guardT = std::max(guardK * sigma, 2.0f) + (deblock > 0.0f ? 6.0f * deblock : 0.0f);
+    const float guardT = std::max(guardK * sigma, guardFloor) + (deblock > 0.0f ? 6.0f * deblock : 0.0f);
     const float sharpTau = 1.5f + 2.0f * sigma;
     gAlignDone = 0; gAlignTotal = 0;
+    LumaMap lmap;
+    const bool localTone = shadows > 0.0f || highlights > 0.0f || clarity > 0.0f;
+    if (localTone) lmap.build(px, w, h);
+    float wb[3];
+    estimateWhiteBalance(px, w, h, wbStrength, wb);
+    { std::lock_guard<std::mutex> lk(gDiffMutex); gDiffSum = gDiffChanged = gDiffCount = 0.0; gDiffMax = 0.0f; }
     constexpr int kTile = 256, kHalo = 6;
     parallelTiles(w, h, kTile, [&](int64_t tx, int64_t ty) {
         const int tw = static_cast<int>(std::min<int64_t>(kTile, w - tx)), th = static_cast<int>(std::min<int64_t>(kTile, h - ty));
@@ -1561,6 +933,8 @@ Java_com_pixr_app_NativeEngine_autoEnhance(JNIEnv* env, jobject /*thiz*/, jintAr
                     }
             buf.swap(sharp);
         }
+        double dSum = 0.0, dChanged = 0.0, dCount = 0.0;
+        float dMax = 0.0f;
         for (int y = 0; y < th; ++y)
             for (int x = 0; x < tw; ++x) {
                 const size_t bi = (static_cast<size_t>(ty - ry0 + y) * rw + (tx - rx0 + x)) * 3;
@@ -1572,19 +946,66 @@ Java_com_pixr_app_NativeEngine_autoEnhance(JNIEnv* env, jobject /*thiz*/, jintAr
                     const float scale = std::fabs(dl) > guardT ? guardT / std::fabs(dl) : 1.0f;
                     for (int c = 0; c < 3; ++c) v[c] = o[c] + clampf((v[c] - o[c]) * scale, -1.5f * guardT, 1.5f * guardT);
                 }
+                if (wbStrength > 0.0f) for (int c = 0; c < 3; ++c) v[c] = clampf(v[c] * wb[c], 0.0f, 255.0f);
+                if (localTone) {
+                    const float L = 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2];
+                    const float Ll = lmap.at(static_cast<int>(tx) + x, static_cast<int>(ty) + y);
+                    if (shadows > 0.0f) {   // éclaircit les zones localement sombres, sans brûler ce qui est déjà clair
+                        const float s = clampf((120.0f - Ll) / 120.0f, 0.0f, 1.0f);
+                        const float f = 1.0f + shadows * 0.9f * s * clampf(1.0f - L / 200.0f, 0.0f, 1.0f);
+                        for (int c = 0; c < 3; ++c) v[c] *= f;
+                    }
+                    if (highlights > 0.0f) {   // tasse les zones localement très claires
+                        const float hh = clampf((Ll - 150.0f) / 105.0f, 0.0f, 1.0f);
+                        const float f = 1.0f - highlights * 0.35f * hh * clampf(L / 255.0f, 0.0f, 1.0f);
+                        for (int c = 0; c < 3; ++c) v[c] *= f;
+                    }
+                    if (clarity > 0.0f) {   // contraste local sur les tons moyens (rayon large : pas de halo sur les détails fins)
+                        const float L2 = 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2];
+                        const float mid = 4.0f * clampf(L2 / 255.0f, 0.0f, 1.0f) * (1.0f - clampf(L2 / 255.0f, 0.0f, 1.0f));
+                        const float d = clampf(clarity * 0.9f * (L2 - Ll) * mid, -35.0f, 35.0f);
+                        for (int c = 0; c < 3; ++c) v[c] += d;
+                    }
+                    for (int c = 0; c < 3; ++c) v[c] = clampf(v[c], 0.0f, 255.0f);
+                }
                 tone.apply(v);
                 uint32_t c[3];
                 for (int k = 0; k < 3; ++k) c[k] = static_cast<uint32_t>(clampf(v[k], 0.0f, 255.0f) + 0.5f);
                 out[static_cast<size_t>(ty + y) * w + tx + x] = static_cast<jint>(0xFF000000u | (c[0] << 16) | (c[1] << 8) | c[2]);
+                // Écart avec la photo d'origine (moyenne des 3 canaux, niveaux 0..255).
+                const uint32_t o = static_cast<uint32_t>(px[static_cast<size_t>(ty + y) * w + tx + x]);
+                const int dr = std::abs(static_cast<int>(c[0]) - static_cast<int>((o >> 16) & 0xFF));
+                const int dg = std::abs(static_cast<int>(c[1]) - static_cast<int>((o >> 8) & 0xFF));
+                const int db = std::abs(static_cast<int>(c[2]) - static_cast<int>(o & 0xFF));
+                const int dm = std::max(dr, std::max(dg, db));
+                dSum += (dr + dg + db) / 3.0; dCount += 1.0;
+                if (dm >= 3) dChanged += 1.0;
+                dMax = std::max(dMax, static_cast<float>(dm));
             }
+        std::lock_guard<std::mutex> lk(gDiffMutex);
+        gDiffSum += dSum; gDiffChanged += dChanged; gDiffCount += dCount; gDiffMax = std::max(gDiffMax, dMax);
     });
     env->ReleaseIntArrayElements(srcArr, px, JNI_ABORT);
     env->SetIntArrayRegion(outArr, 0, w * h, out.data());
     return outArr;
 }
 
-// Fusion d'une rafale de photos (galerie / appareil photo du téléphone), 2 à 12 images ARGB de même taille,
-// la première servant de référence. Comme la fusion RAW : alignement sous-pixel (global + local), rejet du
+// Écart de la dernière amélioration : [écart moyen (niveaux 0..255), part des pixels changés d'au moins 3 niveaux 0..1,
+// écart maximal]. Sert à dire honnêtement si la photo a vraiment changé.
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_pixr_app_NativeEngine_lastDiff(JNIEnv* env, jobject /*thiz*/) {
+    float out[3] = {0, 0, 0};
+    {
+        std::lock_guard<std::mutex> lk(gDiffMutex);
+        if (gDiffCount > 0.0) { out[0] = static_cast<float>(gDiffSum / gDiffCount); out[1] = static_cast<float>(gDiffChanged / gDiffCount); out[2] = gDiffMax; }
+    }
+    jfloatArray res = env->NewFloatArray(3);
+    if (res) env->SetFloatArrayRegion(res, 0, 3, out);
+    return res;
+}
+
+// Fusion d'une rafale de photos (galerie), 2 à 12 images ARGB de même taille,
+// la première servant de référence. Alignement sous-pixel (global + local), rejet du
 // mouvement adapté au bruit, régression à noyau adaptatif sur la grille de sortie (vraie super-résolution
 // quand les photos sont légèrement décalées), débruitage résiduel et accentuation à seuil.
 // params : [σ bruit (0 = estimé), accentuation, débruitage 0..1 (négatif = auto)]. factor : 1 ou 2.

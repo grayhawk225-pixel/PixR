@@ -14,6 +14,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
@@ -42,6 +43,9 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
         }
     }
+    androidResources {
+        noCompress += "onnx"
+    }
     packaging {
         resources {
             excludes += setOf("META-INF/DEPENDENCIES", "META-INF/AL2.0", "META-INF/LGPL2.1")
@@ -59,7 +63,10 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling:1.6.6")
     implementation("androidx.compose.material:material-icons-extended:1.6.6")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("androidx.work:work-runtime-ktx:2.9.0")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:runner:1.5.2")
 }

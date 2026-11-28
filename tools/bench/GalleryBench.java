@@ -118,7 +118,6 @@ public class GalleryBench {
         int[] t2 = render(W * 2, H * 2, 1.0, 0, 0, 0, null);
         System.out.println("== Sortie x2 (vérité = scène à double résolution) ==");
         report("1 photo, agrandissement simple", e.upscale(fr[0], W, H, 2, 0, 0, 256), t2, W * 2, 2);
-        report("ancienne fusion (8 photos)", e.fuse(fr, W, H, 70), t2, W * 2, 2);
         report("nouvelle fusion (8 photos)", e.fuseBurst(fr, W, H, 2, new float[]{0, 0.5f, -1}), t2, W * 2, 2);
         System.out.println("== Sortie x1 ==");
         report("1 photo (telle quelle)", fr[0], t1, W, 1);
